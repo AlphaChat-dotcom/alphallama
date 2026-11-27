@@ -157,6 +157,7 @@ ALPHA_CUDA_API_C void ggml_cuda_expert_pcache_set_cpu_inline(int enable, int spl
 #include <filesystem>
 #include <algorithm>
 #include <cerrno>
+#include <ctime>
 #include <sys/stat.h>
 #ifdef ALPHA_HAS_ALPHAINFER
 #include "alphainfer/src/core/wddm_budget.h"   // Windows video-memory budget for the free-VRAM figure
@@ -3586,6 +3587,25 @@ int main(int argc, char ** argv) {
     } else if (strcmp(host, "127.0.0.1") != 0 && strcmp(host, "localhost") != 0 && strcmp(host, "::1") != 0) {
         fprintf(stderr, "[serve] WARNING: listening on %s with no API key: anyone who can reach this port can use the "
                         "server. Set --api-key (or ALPHA_API_KEY) or bind 127.0.0.1.\n", host);
+    }
+
+    // ALPHA_SERVE_ACCESS_LOG=1: one line per request with the client address (health probes left out), so the log of a
+    // long-running server shows who used it and when
+    if (const char * al = getenv("ALPHA_SERVE_ACCESS_LOG"); al && atoi(al) != 0) {
+        http.set_logger([](const httplib::Request & req, const httplib::Response & res) {
+            if (req.path == "/health") return;
+            const time_t now = time(nullptr);
+            struct tm tmv;
+#if defined(_WIN32)
+            gmtime_s(&tmv, &now);
+#else
+            gmtime_r(&now, &tmv);
+#endif
+            char ts[32];
+            strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+            fprintf(stderr, "[access] %s %s:%d %s %s -> %d\n", ts, req.remote_addr.c_str(), req.remote_port,
+                    req.method.c_str(), req.path.c_str(), res.status);
+        });
     }
 
     // ALPHA_SERVE_WARMUP: /health reports "loading" (503) until the startup warm-up request has finished
