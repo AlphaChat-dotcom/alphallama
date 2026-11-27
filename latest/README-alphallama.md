@@ -1,7 +1,7 @@
 # alphallama-latest
 
 `latest/` is the source of `alphallama-latest`, AlphaLlama's second engine for model families that the main engine
-does not implement yet (currently Inkling 2). It is llama.cpp at a recent release plus the pull requests that model
+does not implement yet (currently Inkling 2, Hy4-Flash, MiniMax-M3, Ling-3.2, and PrismML's Ternary Bonsai). It is llama.cpp at a recent release plus the pull requests that model
 support needs, plus our kernels, built as its own CMake project into one static executable.
 
 `alphallama-serve` hands a model over to it by itself: when the GGUF's `general.architecture` is unknown to the main
@@ -11,6 +11,11 @@ the measured serving profile: one slot, 32K context, q8_0 KV cache, a 512 MiB fi
 n-gram lookup speculation (`--spec-type ngram-mod`). `ALPHA_LATEST_DRAFTER=1` uses a DFlash / DSpark drafter found in
 the model's directory instead. Speculation here is not token-identical to plain decoding.
 
+A model with PrismML Hadamard-folded weights (`prism.hadamard.*` keys, e.g. Ternary Bonsai) is handed over even when the
+main engine knows its architecture, since only this engine applies the activation transform. It gets PrismML's preset
+instead: full offload, flash attention, 16K context, f16 KV cache, and the model's own MTP head at depth 3 when the file
+has one. PrismML's PTQ1_0 / PQ2_0 files are not supported yet; use the Q2_0 file.
+
 Build: configure AlphaLlama with `-DALPHA_LATEST=ON` (the backend options carry over; `-DALPHA_LATEST_JOBS=N` limits
 the parallel jobs). The release packages for Linux CUDA, Windows CUDA and macOS include it.
 
@@ -19,6 +24,10 @@ the parallel jobs). The release packages for Linux CUDA, Windows CUDA and macOS 
 - llama.cpp release `b12631` (https://github.com/ggml-org/llama.cpp), MIT License.
 - The pull requests below, merged in this order on top of it (the set Unsloth pins for its llama.cpp build
   `b12631-mix-acc0843`, https://github.com/unslothai/llama.cpp), MIT License.
+- Later upstream llama.cpp changes added on top, for newer models (MIT License):
+  - ggml-org/llama.cpp #32960 (`c94333133`): Hy4-Flash (`hy_v4_flash`) on the DSA iSWA cache
+  - ggml-org/llama.cpp #33081 (`492d23cc9`): bailingmoe3 (Ling-3.2) short convolution fusion
+  - ggml-org/llama.cpp #33111 (`4d9480a99`, not merged upstream yet): MiniMax-M3 indexer tensors on every layer
 - Our changes, MIT License like the rest of this directory:
   - `ggml/src/ggml-cuda/loop-ctrl.cu`: the loop control of looped layers in two kernels (exact where the unfused
     chain runs `mul_mat_vec_f`)
