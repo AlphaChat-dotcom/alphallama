@@ -1512,7 +1512,9 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
         std::string spec_type;
         const std::string drafter = dr && atoi(dr) != 0 ? alpha_latest_find_drafter(model_path, n_vocab, spec_type) : "";
         if (!drafter.empty()) {
-            for (const char * a : { "-md", drafter.c_str(), "--spec-type", spec_type.c_str(), "--spec-draft-n-max", "3" }) args.push_back(a);
+            for (const char * a : { "-md", drafter.c_str(), "--spec-type", spec_type.c_str() }) args.push_back(a);
+            // the depth is the user's when given (the last occurrence would win, so the default must not follow it)
+            if (!given({ "--spec-draft-n-max" }) && !getenv("LLAMA_ARG_SPEC_DRAFT_N_MAX")) { args.push_back("--spec-draft-n-max"); args.push_back("3"); }
         } else {
             for (const char * a : { "--spec-type", "ngram-mod" }) args.push_back(a);
         }
