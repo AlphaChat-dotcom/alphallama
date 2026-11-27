@@ -1231,6 +1231,51 @@ private:
 
         const bool is_resume = sleeping;
 
+        // a drafter added by alphallama-serve's hand-over (ALPHA_LATEST_DRAFTER_FIT=1) is kept only when the fit can hold
+        // it with the whole model in device memory; otherwise the fit would move layers of the model to the CPU, which
+        // costs more than the drafter gains, so continue with n-gram lookup instead
+        // ALPHA_LATEST_DRAFTER_FIT=2: the context size is the hand-over's default, so a smaller one is tried before giving
+        // up the drafter (with the output head on the CPU every verify computes its logits there, with the GPU idle)
+        if (const char * fc = getenv("ALPHA_LATEST_DRAFTER_FIT"); fc && atoi(fc) != 0 && !is_resume &&
+                params.fit_params && params.speculative.has_dft()) {
+            auto fits_whole = [&](int32_t n_ctx) {
+                common_params p = params;
+                p.n_ctx = n_ctx;
+                auto mparams = common_model_params_to_llama(p);
+                auto cparams = common_context_params_to_llama(p);
+                const int32_t  ngl0  = mparams.n_gpu_layers;
+                const uint32_t nctx0 = cparams.n_ctx;
+                common_fit_apply(p, mparams, cparams);
+                // the override list is padded for the fit (arg.cpp), so a new first entry means it moved tensors
+                return !(mparams.n_gpu_layers != ngl0 || cparams.n_ctx != nctx0 ||
+                    (!p.tensor_buft_overrides.empty() && p.tensor_buft_overrides[0].pattern != nullptr &&
+                     params.tensor_buft_overrides[0].pattern == nullptr));
+            };
+            bool moved = !fits_whole(params.n_ctx);
+            if (moved && atoi(fc) == 2) {
+                for (const int32_t n_ctx : { 12288, 8192, 6144, 4096 }) {
+                    if (n_ctx >= params.n_ctx) {
+                        continue;
+                    }
+                    if (fits_whole(n_ctx)) {
+                        SRV_WRN("the drafter fits beside the whole model only with a smaller context: %d instead of %d tokens "
+                                "(give -c to choose; a larger one drops the drafter)\n", n_ctx, params.n_ctx);
+                        params.n_ctx = n_ctx;
+                        moved = false;
+                        break;
+                    }
+                }
+            }
+            if (moved) {
+                SRV_WRN("the drafter '%s' does not fit beside the model in free device memory (the fit would move layers "
+                        "to the CPU or shorten the context); continuing without it, with n-gram lookup "
+                        "(free more GPU memory, lower -c, or set ALPHA_LATEST_DRAFTER=0 to skip this check)\n",
+                        params.speculative.draft.mparams.path.c_str());
+                params.speculative.draft.mparams = {};
+                params.speculative.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
+            }
+        }
+
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;

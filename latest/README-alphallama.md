@@ -1,7 +1,7 @@
 # alphallama-latest
 
 `latest/` is the source of `alphallama-latest`, AlphaLlama's second engine for model families that the main engine
-does not implement yet (currently Inkling 2, Hy4-Flash, MiniMax-M3, Ling-3.2, and PrismML's Ternary Bonsai). It is llama.cpp at a recent release plus the pull requests that model
+does not implement yet (currently Inkling 2, Ripple, Hy4-Flash, MiniMax-M3, Ling-3.2, and PrismML's Ternary Bonsai). It is llama.cpp at a recent release plus the pull requests that model
 support needs, plus our kernels, built as its own CMake project into one static executable.
 
 `alphallama-serve` hands a model over to it by itself: when the GGUF's `general.architecture` is unknown to the main
@@ -9,7 +9,10 @@ engine and `alphallama-latest` sits next to `alphallama-serve`, the process cont
 same port with the same OpenAI-compatible API (`ALPHA_LATEST=0` turns this off). Where they are not given, it applies
 the measured serving profile: one slot, 32K context, q8_0 KV cache, a 512 MiB fit margin, sampling on the GPU, and
 n-gram lookup speculation (`--spec-type ngram-mod`). `ALPHA_LATEST_DRAFTER=1` uses a DFlash / DSpark drafter found in
-the model's directory instead. Speculation here is not token-identical to plain decoding.
+the model's directory instead, at a 16K context unless `-c` is given. The model and the drafter are kept wholly in GPU
+memory: without `-c` the context shrinks (to 12K, 8K, 6K or 4K) when that is needed, and when they do not fit even then,
+or at a context given with `-c`, it continues with n-gram lookup. Either case is logged. Speculation here is not token-identical to plain decoding: the verify pass
+computes several tokens at once, and where the top two candidates are nearly tied the choice can differ.
 
 A model with PrismML Hadamard-folded weights (`prism.hadamard.*` keys, e.g. Ternary Bonsai) is handed over even when the
 main engine knows its architecture, since only this engine applies the activation transform. It gets PrismML's preset

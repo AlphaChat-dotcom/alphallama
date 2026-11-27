@@ -1496,7 +1496,8 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
         }
     }
     if (!given({ "-np", "--parallel" }))               { args.push_back("-np"); args.push_back("1"); }
-    if (!given({ "-c", "--ctx-size" }))                { args.push_back("-c"); args.push_back("32768"); }
+    size_t ctx_default = 0;   // index of the default context size in args, 0 if the user gave one
+    if (!given({ "-c", "--ctx-size" }))                { args.push_back("-c"); args.push_back("32768"); ctx_default = args.size() - 1; }
     // the rest is the profile measured for Inkling-2-Mini; a PrismML model keeps the preset above
     if (!prism) {
     if (!given({ "-ctk", "--cache-type-k" }))          { args.push_back("-ctk"); args.push_back("q8_0"); }
@@ -1509,10 +1510,16 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
     // drafter found beside the model instead. Not token-identical to plain decoding.
     if (!given({ "-md", "--model-draft", "--spec-draft-model", "--spec-type" })) {
         const char * dr = getenv("ALPHA_LATEST_DRAFTER");
+        const bool use_drafter = dr && atoi(dr) != 0;
         std::string spec_type;
-        const std::string drafter = dr && atoi(dr) != 0 ? alpha_latest_find_drafter(model_path, n_vocab, spec_type) : "";
+        const std::string drafter = use_drafter ? alpha_latest_find_drafter(model_path, n_vocab, spec_type) : "";
         if (!drafter.empty()) {
             for (const char * a : { "-md", drafter.c_str(), "--spec-type", spec_type.c_str() }) args.push_back(a);
+            // alphallama-latest drops the drafter (n-gram lookup instead) when the pair does not fit in device memory
+            // (2: the context below is our default, so it may shrink to keep the drafter and the whole model on the GPU)
+            setenv("ALPHA_LATEST_DRAFTER_FIT", ctx_default ? "2" : "1", 0);
+            // a model and its drafter near the card's memory need a smaller context than the 32K default
+            if (ctx_default) args[ctx_default] = "16384";
             // the depth is the user's when given (the last occurrence would win, so the default must not follow it)
             if (!given({ "--spec-draft-n-max" }) && !getenv("LLAMA_ARG_SPEC_DRAFT_N_MAX")) { args.push_back("--spec-draft-n-max"); args.push_back("3"); }
         } else {
