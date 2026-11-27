@@ -1412,19 +1412,43 @@ static std::string alpha_latest_find_drafter(const char * model_path, int64_t n_
     return "";
 }
 
+// whether the first max_bytes of a file contain needle (a GGUF's KV section sits at its start)
+static bool alpha_file_head_contains(const char * path, const char * needle, size_t max_bytes) {
+    FILE * f = fopen(path, "rb");
+    if (!f) return false;
+    std::vector<char> buf(max_bytes);
+    const size_t n = fread(buf.data(), 1, buf.size(), f);
+    fclose(f);
+    const size_t nl = strlen(needle);
+    return std::search(buf.begin(), buf.begin() + n, needle, needle + nl) != buf.begin() + n;
+}
+
 static void alpha_latest_handoff(const char * model_path, int argc, char ** argv) {
     const char * on = getenv("ALPHA_LATEST");
     if (on && atoi(on) == 0) return;
 
     gguf_init_params gp = { /*no_alloc=*/ true, /*ctx=*/ nullptr };
     gguf_context * gc = gguf_init_from_file(model_path, gp);
-    if (!gc) return;   // not a readable GGUF: the normal load reports it
+    if (!gc) {
+        // PrismML's own tensor types (PTQ1_0 = 143, PQ2_0 = 142) are unknown to both engines: name the file that runs
+        if (alpha_file_head_contains(model_path, "prism.hadamard.version", 1 << 20)) {
+            fprintf(stderr, "[latest] %s is a PrismML PTQ1_0 / PQ2_0 file, which this release cannot load; use the Q2_0 "
+                            "file of the same model (for example Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf)\n", model_path);
+            exit(1);
+        }
+        return;   // not a readable GGUF: the normal load reports it
+    }
     std::string arch;
     { const int64_t k = gguf_find_key(gc, "general.architecture"); if (k >= 0) arch = gguf_get_val_str(gc, k); }
+    // PrismML Hadamard-folded weights (Ternary Bonsai): only alphallama-latest applies the activation transform; the main
+    // engine would load the file and compute with unrotated activations (wrong text, no error)
+    const bool prism = gguf_find_key(gc, "prism.hadamard.version") >= 0;
     int64_t n_vocab = -1;
     { const int64_t k = gguf_find_key(gc, (arch + ".vocab_size").c_str()); if (k >= 0 && gguf_get_kv_type(gc, k) == GGUF_TYPE_UINT32) n_vocab = gguf_get_val_u32(gc, k); }
+    bool mtp = false;
+    { const int64_t k = gguf_find_key(gc, (arch + ".nextn_predict_layers").c_str()); if (k >= 0 && gguf_get_kv_type(gc, k) == GGUF_TYPE_UINT32) mtp = gguf_get_val_u32(gc, k) > 0; }
     gguf_free(gc);
-    if (arch.empty() || llama_model_arch_supported(arch.c_str())) return;
+    if (arch.empty() || (llama_model_arch_supported(arch.c_str()) && !prism)) return;
 
 #if defined(_WIN32)
     const std::string exe = alpha_self_dir(argv) + "\\alphallama-latest.exe";
@@ -1433,6 +1457,10 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
 #endif
     struct stat st;
     if (stat(exe.c_str(), &st) != 0) {
+        if (prism) {   // falling back to the main engine is the wrong-output case
+            fprintf(stderr, "[latest] '%s' uses PrismML Hadamard-folded weights, which only alphallama-latest runs, and it is not installed next to this binary\n", model_path);
+            exit(1);
+        }
         fprintf(stderr, "[latest] architecture '%s' is not supported by this engine, and alphallama-latest is not installed next to it\n", arch.c_str());
         return;
     }
@@ -1455,8 +1483,21 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
         }
         args.push_back(strcmp(argv[i], "--ubatch") == 0 ? "-ub" : argv[i]);
     }
+    if (prism) {
+        // PrismML's consumer-card preset, as measured for Ternary Bonsai 2.5 27B (RTX 3090): full offload, flash
+        // attention, 16K context, f16 KV, and the model's own MTP head at depth 3 when the file has one
+        if (!given({ "-np", "--parallel" }))           { args.push_back("-np"); args.push_back("1"); }
+        if (!given({ "-c", "--ctx-size" }))            { args.push_back("-c"); args.push_back("16384"); }
+        if (!given({ "-ngl", "--gpu-layers", "--n-gpu-layers" })) { args.push_back("-ngl"); args.push_back("99"); }
+        if (!given({ "-fa", "--flash-attn" }))         { args.push_back("-fa"); args.push_back("on"); }
+        if (mtp && !given({ "-md", "--model-draft", "--spec-draft-model", "--spec-type" })) {
+            for (const char * a : { "--spec-type", "draft-mtp", "--spec-draft-n-min", "0", "--spec-draft-n-max", "3", "--spec-draft-p-min", "0" }) args.push_back(a);
+        }
+    }
     if (!given({ "-np", "--parallel" }))               { args.push_back("-np"); args.push_back("1"); }
     if (!given({ "-c", "--ctx-size" }))                { args.push_back("-c"); args.push_back("32768"); }
+    // the rest is the profile measured for Inkling-2-Mini; a PrismML model keeps the preset above
+    if (!prism) {
     if (!given({ "-ctk", "--cache-type-k" }))          { args.push_back("-ctk"); args.push_back("q8_0"); }
     if (!given({ "-ctv", "--cache-type-v" }))          { args.push_back("-ctv"); args.push_back("q8_0"); }
     if (!given({ "-fitt", "--fit-target" }))           { args.push_back("-fitt"); args.push_back("512"); }
@@ -1474,6 +1515,7 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
         } else {
             for (const char * a : { "--spec-type", "ngram-mod" }) args.push_back(a);
         }
+    }
     }
 
     std::string line;
@@ -1507,7 +1549,7 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
     }
     const intptr_t ph = _spawnv(_P_NOWAIT, exe.c_str(), av.data());
-    if (ph == -1) { fprintf(stderr, "[latest] could not start %s: %s\n", exe.c_str(), strerror(errno)); return; }
+    if (ph == -1) { fprintf(stderr, "[latest] could not start %s: %s\n", exe.c_str(), strerror(errno)); if (prism) exit(1); return; }
     if (job && !AssignProcessToJobObject(job, (HANDLE) ph)) {
         fprintf(stderr, "[latest] note: alphallama-latest is not in a job (error %lu): stopping this process will not stop it\n", GetLastError());
     }
@@ -1521,6 +1563,7 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
     av.push_back(nullptr);
     execv(exe.c_str(), av.data());
     fprintf(stderr, "[latest] could not start %s: %s\n", exe.c_str(), strerror(errno));
+    if (prism) exit(1);   // the main engine would give wrong output on this file
 #endif
 }
 
