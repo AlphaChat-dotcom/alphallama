@@ -177,6 +177,19 @@ static int         g_reasoning_budget = -1;
 static bool        g_answer_room = true;
 static bool        g_speed_drafter_missing = false;   // ALPHA_SPEED_MODE on a row whose speed drafter file is absent
 static std::string g_reasoning_budget_msg = "\n\nConsidering the limited time, I have to give the solution based on the thinking directly now.\n";
+// The reply's token limit: max_tokens, else max_completion_tokens; with neither, the reply may run to the end of the
+// slot's context (as upstream's server does), not a fixed default that silently cut agents and SDK apps short.
+template <typename J>
+static int alpha_request_max_tokens(const J & body, int n_prompt) {
+    for (const char * k : { "max_tokens", "max_completion_tokens" }) {
+        if (body.contains(k) && !body[k].is_null()) {
+            return body.value(k, 0);
+        }
+    }
+    const int ctx = alphaserve::g_serve_ctx_per_slot;
+    return ctx > 0 ? std::max(1, ctx - n_prompt) : (1 << 30);
+}
+
 template <typename J>
 static void alpha_reasoning_budget(const J & body, const std::string & prompt, const llama_vocab * vocab,
                                    alphaserve::InferenceRequest & ireq) {   // after ireq.max_tokens is set
@@ -3996,10 +4009,9 @@ int main(int argc, char ** argv) {
 
             alphaserve::InferenceRequest ireq;
             ireq.request_id = req_id;
+            ireq.max_tokens = alpha_request_max_tokens(body, (int) tokens.size());
             ireq.prompt_tokens = std::move(tokens);
             ireq.mm = mmp;
-            ireq.max_tokens = body.contains("max_tokens") || !body.contains("max_completion_tokens")
-                            ? body.value("max_tokens", 200) : body.value("max_completion_tokens", 200);
             alpha_reasoning_budget(body, prompt, vocab, ireq);
             ireq.temperature = body.value("temperature", 0.7f);
             ireq.top_k = body.value("top_k", 40);
@@ -4367,8 +4379,7 @@ int main(int argc, char ** argv) {
         ireq.request_id = req_id;
         const int n_prompt_c = (int) tokens.size();
         ireq.prompt_tokens = std::move(tokens);
-        ireq.max_tokens = body.contains("max_tokens") || !body.contains("max_completion_tokens")
-                        ? body.value("max_tokens", 200) : body.value("max_completion_tokens", 200);
+        ireq.max_tokens = alpha_request_max_tokens(body, n_prompt_c);
         alpha_reasoning_budget(body, prompt, vocab, ireq);
         ireq.temperature = body.value("temperature", 0.7f);
         ireq.top_k = body.value("top_k", 40);
