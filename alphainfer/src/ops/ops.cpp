@@ -4,6 +4,7 @@
 #include "ops/adapter.h"
 #include "kernels/kernels.h"
 #include "kernels/moe_down9.h"
+#include "core/prism_hadamard.h"
 
 #include "ggml.h"
 
@@ -290,7 +291,20 @@ Tensor embed(Device & d, const Tensor & table, const Tensor & ids) {
         return embed_native_q4k(d, table, ids);
     }
     Call c(d);
-    return c.run(ggml_get_rows(c.ctx(), c.in(table, "tok_embd"), c.in(ids, "ids")));
+    Tensor out = c.run(ggml_get_rows(c.ctx(), c.in(table, "tok_embd"), c.in(ids, "ids")));
+    // [ai6] a prism.hadamard latent table stores rotated rows: restore the primal basis, D (H e)
+    if (const prism::Latent * lt = prism::latent(table.data)) {
+        if (out.type != F32 || !out.contiguous() || out.ne[0] != lt->width) {
+            throw std::runtime_error("embed: prism latent rows must be contiguous f32 of the table width");
+        }
+        float *       px = (float *) out.data;
+        const int     wd = lt->width;
+        const int64_t nr = out.ne[1] * out.ne[2] * out.ne[3];
+        const float * sg = lt->signs;
+        Device *      dv = &d;
+        adapter::native(d, [=]() { prism::inverse_rows(px, wd, nr, wd, sg, adapter::stream(*dv)); });
+    }
+    return out;
 }
 
 Tensor rmsnorm(Device & d, const Tensor & x, const Tensor & w, float eps) {
@@ -1685,10 +1699,11 @@ void mtp_step_inputs(Device & d, const Tensor & base, const Tensor & m, int64_t 
 Tensor mtp_input(Device & d, const Tensor & table, const Tensor & ids, const Tensor & H,
                  const Tensor & enorm, const Tensor & hnorm, const Tensor & eh_proj, float eps) {
     const bool    q4k = table.type == Q4_K && ids.type == I32 && ids.contiguous();
-    const Tensor  et  = q4k ? embed_native_q4k(d, table, ids) : Tensor{};
+    const bool    lat = prism::latent(table.data) != nullptr;   // [ai6] rows need the inverse transform: op::embed
+    const Tensor  et  = q4k ? embed_native_q4k(d, table, ids) : lat ? embed(d, table, ids) : Tensor{};
     Call c(d);
     ggml_context * g = c.ctx();
-    ggml_tensor * e  = q4k ? c.in(et, "mtp_embd") : ggml_get_rows(g, c.in(table, "tok_embd"), c.in(ids, "mtp_ids"));
+    ggml_tensor * e  = (q4k || lat) ? c.in(et, "mtp_embd") : ggml_get_rows(g, c.in(table, "tok_embd"), c.in(ids, "mtp_ids"));
     ggml_tensor * en = ggml_mul(g, ggml_rms_norm(g, e, eps), c.in(enorm, "enorm"));
     ggml_tensor * hn = ggml_mul(g, ggml_rms_norm(g, c.in(H, "mtp_h"), eps), c.in(hnorm, "hnorm"));
     return c.run(ggml_mul_mat(g, c.in(eh_proj, "eh_proj"), ggml_concat(g, en, hn, 0)));
@@ -2346,9 +2361,26 @@ MoeOut dense_ffn_residual_norm(Device & d, const Tensor & x, const Tensor & r, c
         ggml_context * g  = c.ctx();
         ggml_tensor *  gx = c.in(x, "ffn_in");
         // separate gate and up: at one column the backend fuses gate + up + SwiGLU into one MMVQ call
-        ggml_tensor * up   = ggml_mul_mat(g, c.in(w.sh_up, "ffn_up"), gx);
-        ggml_tensor * gate = ggml_mul_mat(g, c.in(w.sh_gate, "ffn_gate"), gx);
-        dn = c.run(ggml_mul_mat(g, c.in(w.sh_down, "ffn_down"), ggml_swiglu_split(g, gate, up)));
+        // [ai6] ternary gate + up stored back to back: one product over the [K, 2F] span (one Hadamard prep)
+        const Tensor & wg = w.sh_gate;
+        const Tensor & wu = w.sh_up;
+        const bool tern = (wg.type == PTQ1_0 || wg.type == PQ2_0) && wu.type == wg.type && wu.ne[0] == wg.ne[0] &&
+                          wu.ne[1] == wg.ne[1] && wg.contiguous() && wu.contiguous() &&
+                          (const char *) wg.data + wg.nbytes() == (const char *) wu.data;
+        if (tern) {
+            Tensor gu = wg;
+            gu.ne[1]  = wg.ne[1] + wu.ne[1];
+            set_contiguous_strides(gu);
+            ggml_tensor * mm   = ggml_mul_mat(g, c.in(gu, "ffn_gate_up"), gx);
+            const int64_t F    = wg.ne[1];
+            ggml_tensor * gate = ggml_view_2d(g, mm, F, mm->ne[1], mm->nb[1], 0);
+            ggml_tensor * up   = ggml_view_2d(g, mm, F, mm->ne[1], mm->nb[1], (size_t) F * ggml_element_size(mm));
+            dn = c.run(ggml_mul_mat(g, c.in(w.sh_down, "ffn_down"), ggml_swiglu_split(g, gate, up)));
+        } else {
+            ggml_tensor * up   = ggml_mul_mat(g, c.in(w.sh_up, "ffn_up"), gx);
+            ggml_tensor * gate = ggml_mul_mat(g, c.in(w.sh_gate, "ffn_gate"), gx);
+            dn = c.run(ggml_mul_mat(g, c.in(w.sh_down, "ffn_down"), ggml_swiglu_split(g, gate, up)));
+        }
     }
     MoeOut o;
     if (next_norm != nullptr && next_norm->valid()) {

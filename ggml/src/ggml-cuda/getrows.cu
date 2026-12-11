@@ -287,6 +287,14 @@ static void ggml_cuda_get_rows_switch_src0_type(
         const size_t nb1, const size_t nb2, const size_t nb3,
         cudaStream_t stream) {
     switch (src0_type) {
+        case GGML_TYPE_PTQ1_0:   // [ALPHA_TERN]
+            get_rows_cuda_q<128, 1, dequantize_ptq1_0>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_PQ2_0:    // [ALPHA_TERN]
+            get_rows_cuda_q<128, 1, dequantize_pq2_0>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
         case GGML_TYPE_F16:
             get_rows_cuda_float((const half *) src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);

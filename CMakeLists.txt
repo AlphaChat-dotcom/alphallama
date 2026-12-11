@@ -32,7 +32,7 @@ else()
 endif()
 
 # Release name and semantic version, shown by --version, the build-info line and the server banners.
-set(ALPHALLAMA_VERSION      "2.0.13")
+set(ALPHALLAMA_VERSION      "2.0.14")
 set(ALPHALLAMA_VERSION_NAME "AlphaLlama v2")
 
 option(LLAMA_USE_SYSTEM_GGML "Use system libggml" OFF)
@@ -307,14 +307,25 @@ if (ALPHA_LATEST)
     if (ALPHA_LATEST_JOBS)
         set(ALPHA_LATEST_PARALLEL --parallel ${ALPHA_LATEST_JOBS})
     endif()
+    # alphallama-gestalt: the Gestalt engine server (latest/tools/gestalt) that `alphallama-serve --models` starts.
+    # Linux only in the first build: the server is POSIX-only (fork, pipes, signal thread) and has not run on macOS,
+    # where the front's memory check (nvidia-smi) does not apply; Windows and macOS builds make only alphallama-latest.
+    set(ALPHA_LATEST_TARGETS llama-server)
+    set(ALPHA_GESTALT_COPY "")
+    if (NOT WIN32 AND NOT APPLE)
+        list(APPEND ALPHA_LATEST_TARGETS llama-gestalt-server)
+        set(ALPHA_GESTALT_COPY COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/bin/llama-gestalt-server${CMAKE_EXECUTABLE_SUFFIX}
+                                       ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/alphallama-gestalt${CMAKE_EXECUTABLE_SUFFIX})
+    endif()
     ExternalProject_Add(alphallama-latest
         SOURCE_DIR      ${CMAKE_CURRENT_SOURCE_DIR}/latest
         BINARY_DIR      ${CMAKE_BINARY_DIR}/latest
         LIST_SEPARATOR  |
         CMAKE_ARGS      ${ALPHA_LATEST_ARGS}
-        BUILD_COMMAND   ${CMAKE_COMMAND} --build <BINARY_DIR> --config Release --target llama-server ${ALPHA_LATEST_PARALLEL}
+        BUILD_COMMAND   ${CMAKE_COMMAND} --build <BINARY_DIR> --config Release --target ${ALPHA_LATEST_TARGETS} ${ALPHA_LATEST_PARALLEL}
         INSTALL_COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/bin/llama-server${CMAKE_EXECUTABLE_SUFFIX}
                         ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/alphallama-latest${CMAKE_EXECUTABLE_SUFFIX}
+                        ${ALPHA_GESTALT_COPY}
         BUILD_ALWAYS    ON
         USES_TERMINAL_BUILD ON)
 endif()

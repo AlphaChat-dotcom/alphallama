@@ -921,6 +921,19 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    // [ALPHA_PRISM_TYPES] storage only: sizes for gguf / ggml_nbytes; no conversion, no CPU ops
+    [GGML_TYPE_PQ2_0] = {
+        .type_name                = "pq2_0",
+        .blck_size                = 128,
+        .type_size                = 34,
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_PTQ1_0] = {
+        .type_name                = "ptq1_0",
+        .blck_size                = 128,
+        .type_size                = 28,
+        .is_quantized             = true,
+    },
     [GGML_TYPE_TQ1_0] = {
         .type_name                = "tq1_0",
         .blck_size                = QK_K,

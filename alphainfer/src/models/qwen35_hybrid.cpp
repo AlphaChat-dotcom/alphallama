@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "models/qwen35_hybrid.h"
 #include "kernels/kernels.h"
+#include "core/prism_hadamard.h"
 
 #include "ggml.h"
 
@@ -279,6 +280,8 @@ bool Qwen35Hybrid::load(Device & dev, const std::string & path, bool verbose, bo
     }
     bind_layers();
     bind_mtp();
+    // [ai6] PrismML Hadamard-folded weights (Ternary Bonsai): register the activation transforms (0 = not folded)
+    prism::setup(w_, spec_.ssm_dt_rank, spec_.ssm_groups);
     fuse_beta_alpha(dev);
     // AI_BOUND_SUB roles that need real requantisation (head, expert_down). After bind_layers so
     // the tensors exist, and after fuse_beta_alpha so spans are already built from the originals.
@@ -345,21 +348,29 @@ void Qwen35Hybrid::build_draft_head(Device & dev) {
     if (!mtp_.valid || *e == 0 || strcmp(e, "off") == 0) {
         return;
     }
-    const int want = strcmp(e, "q4_0") == 0 ? Q4_0 : strcmp(e, "q5_0") == 0 ? Q5_0 : strcmp(e, "q8_0") == 0 ? 8
-                   : strcmp(e, "q3_K") == 0 ? Q3_K : strcmp(e, "q2_K") == 0 ? Q2_K : strcmp(e, "iq4_xs") == 0 ? IQ4_XS
-                   : -1;
+    int want = strcmp(e, "q4_0") == 0 ? Q4_0 : strcmp(e, "q5_0") == 0 ? Q5_0 : strcmp(e, "q8_0") == 0 ? 8
+             : strcmp(e, "q3_K") == 0 ? Q3_K : strcmp(e, "q2_K") == 0 ? Q2_K : strcmp(e, "iq4_xs") == 0 ? IQ4_XS
+             : -1;
     const Tensor & src = output_;
     if (want < 0 || !src.valid()) {
         fprintf(stderr, "[mtp] AI_MTP_DRAFT_Q=%s not understood; draft head unchanged\n", e);
         return;
     }
+    // [ai6] a ternary head (Bonsai PTQ1_0 / PQ2_0) keeps its own type: its rows are COPIED, not requantised (there is no
+    // q4_0 path for type 143, so the draft head used to be DECLINED and the drafts fell back to a view of the first
+    // 131072 merge-order rows: no script-adaptive rows, b7q 2026-11-27). Rows are self-contained blocks along K and the
+    // Hadamard folds along K, so any row subset keeps the transform; the copy is registered with the head's transform.
+    const bool tern = src.type == PTQ1_0 || src.type == PQ2_0;
+    if (tern) {
+        want = src.type;
+    }
     const int64_t hr       = getenv("AI_MTP_HEAD_ROWS") ? atoll(getenv("AI_MTP_HEAD_ROWS")) : 131072;
     const int64_t ncols    = src.ne[0];
     const int64_t rows     = (hr > 0 && hr < src.ne[1]) ? hr : src.ne[1];
-    const int64_t src_rowb = bound_row_bytes(src.type, ncols);
-    const int64_t dst_rowb = bound_row_bytes(want, ncols);
+    const int64_t src_rowb = tern ? (int64_t) ggml_row_size((ggml_type) src.type, ncols) : bound_row_bytes(src.type, ncols);
+    const int64_t dst_rowb = tern ? src_rowb : bound_row_bytes(want, ncols);
     const ggml_type_traits * tr = ggml_get_type_traits((ggml_type) src.type);
-    if (src_rowb == 0 || dst_rowb == 0 || tr == nullptr || tr->to_float == nullptr) {
+    if (src_rowb == 0 || dst_rowb == 0 || tr == nullptr || (!tern && tr->to_float == nullptr)) {
         fprintf(stderr, "[mtp] draft head DECLINED: type %d -> %d not supported\n", src.type, want);
         return;
     }
@@ -373,21 +384,24 @@ void Qwen35Hybrid::build_draft_head(Device & dev) {
     }
     const int64_t      chunk = 4096;
     std::vector<char>  sbuf((size_t) chunk * (size_t) src_rowb);
-    std::vector<float> mid((size_t) chunk * (size_t) ncols);
+    std::vector<float> mid(tern ? 0 : (size_t) chunk * (size_t) ncols);
     // AI_DRAFT_VOCAB (default on): quantise every row on the host, so a request can pick its rows by script
     static const bool  k_dv  = getenv("AI_DRAFT_VOCAB") ? atoi(getenv("AI_DRAFT_VOCAB")) != 0 : true;
     const int64_t      qrows = (k_dv && rows < src.ne[1]) ? src.ne[1] : rows;
     std::vector<char>  dst((size_t) qrows * (size_t) dst_rowb);
     for (int64_t r0 = 0; r0 < qrows; r0 += chunk) {
         const int64_t n = std::min<int64_t>(chunk, qrows - r0);
+        char * sp = tern ? dst.data() + (size_t) r0 * (size_t) dst_rowb : sbuf.data();   // ternary: straight into dst
         if (src.buf < 0) {
-            memcpy(sbuf.data(), (const char *) src.data + (size_t) r0 * (size_t) src_rowb, (size_t) n * (size_t) src_rowb);
+            memcpy(sp, (const char *) src.data + (size_t) r0 * (size_t) src_rowb, (size_t) n * (size_t) src_rowb);
         } else {
-            dev.download(src, sbuf.data(), (size_t) r0 * (size_t) src_rowb, (size_t) n * (size_t) src_rowb);
+            dev.download(src, sp, (size_t) r0 * (size_t) src_rowb, (size_t) n * (size_t) src_rowb);
         }
-        tr->to_float(sbuf.data(), mid.data(), n * ncols);
-        ggml_quantize_chunk((ggml_type) want, mid.data(), dst.data() + (size_t) r0 * (size_t) dst_rowb, 0, n, ncols,
-                            nullptr);
+        if (!tern) {
+            tr->to_float(sbuf.data(), mid.data(), n * ncols);
+            ggml_quantize_chunk((ggml_type) want, mid.data(), dst.data() + (size_t) r0 * (size_t) dst_rowb, 0, n, ncols,
+                                nullptr);
+        }
     }
     Tensor t;
     t.type  = want;
@@ -398,6 +412,13 @@ void Qwen35Hybrid::build_draft_head(Device & dev) {
     t.buf  = dev.alloc_buffer(head_bytes + dev.alignment(), "draft_head");
     t.data = dev.buffer_base(t.buf);
     dev.upload(t, dst.data(), 0, head_bytes);
+    if (tern) {
+        // the folded head's transform for the copy (rows are swapped in place later, so the range stays registered)
+        const bool xf = prism::alias_transform(src.data, t.data, head_bytes);
+        fprintf(stderr, "[mtp] ternary draft head: rows copied, %s\n",
+                xf ? "the head's Hadamard transform registered for the copy"
+                   : "NO transform found for the head (correct only if output.weight is not folded)");
+    }
     draft_head_ = t;
     draft_rowb_ = dst_rowb;
     if (qrows > rows) {
@@ -2007,7 +2028,11 @@ Qwen35Hybrid::MtpOut Qwen35Hybrid::mtp(Device & dev, const Tensor & ids, const T
     const float eps = spec_.rms_eps;
     const op::AttnInputs ain = attn_inputs(head_in);
 
-    Tensor x = op::mtp_input(dev, tok_embd_, ids, H, mtp_.enorm, mtp_.hnorm, mtp_.eh_proj, eps);
+    // [AI_MTP_HNORM] 1 = feed the head the NORMED hidden, as the fork and vLLM do: the trunk row after output_norm,
+    // a chained step the head's previous output after its shared_head_norm. 0 (default until measured) = raw.
+    static const bool hnorm = getenv("AI_MTP_HNORM") && atoi(getenv("AI_MTP_HNORM")) != 0;
+    const Tensor Hin = hnorm ? op::rmsnorm(dev, H, mtp_h_chain_ ? mtp_.shared_norm : out_norm_, eps) : H;
+    Tensor x = op::mtp_input(dev, tok_embd_, ids, Hin, mtp_.enorm, mtp_.hnorm, mtp_.eh_proj, eps);
     Tensor h = op::rmsnorm(dev, x, mtp_.attn_norm, eps);
     Tensor a = op::attn_block(dev, h, mtp_.attn, attn_p_, { kv_.k(mtp_.kv), kv_.v(mtp_.kv) }, ain);
     Tensor r = op::add(dev, a, x);

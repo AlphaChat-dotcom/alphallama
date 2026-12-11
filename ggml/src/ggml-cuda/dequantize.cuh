@@ -107,3 +107,27 @@ static __device__ __forceinline__ void dequantize_q8_0(const void * vx, const in
     v.x *= d;
     v.y *= d;
 }
+
+// [ALPHA_TERN] PrismML PTQ1_0 (28 B / 128: qs[24] 5 trits, qh[2] 4 trits, fp16 d) and PQ2_0 (34 B / 128: fp16 d, qs[32])
+static __device__ __forceinline__ float tern_ptq_elem(const uint8_t * b, const int e) {
+    int k, n;
+    if (e < 80)       { k = e % 16;             n = e / 16; }
+    else if (e < 120) { k = 16 + (e - 80) % 8;  n = (e - 80) / 8; }
+    else              { k = 24 + (e - 120) % 2; n = (e - 120) / 2; }
+    int p = 1;
+    for (int i = 0; i < n; ++i) p *= 3;
+    const uint8_t q = (uint8_t) (b[k] * p);
+    return (float) ((((uint16_t) q * 3) >> 8) - 1);
+}
+static __device__ __forceinline__ void dequantize_ptq1_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const uint8_t * b = (const uint8_t *) vx + ib * 28;
+    const float d = __half2float(*(const half *) (b + 26));
+    v.x = d * tern_ptq_elem(b, iqs);
+    v.y = d * tern_ptq_elem(b, iqs + 1);
+}
+static __device__ __forceinline__ void dequantize_pq2_0(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const uint8_t * b = (const uint8_t *) vx + ib * 34;
+    const float d = __half2float(*(const half *) b);
+    v.x = d * (float) (((b[2 + iqs / 4] >> (2 * (iqs % 4))) & 3) - 1);
+    v.y = d * (float) (((b[2 + (iqs + 1) / 4] >> (2 * ((iqs + 1) % 4))) & 3) - 1);
+}

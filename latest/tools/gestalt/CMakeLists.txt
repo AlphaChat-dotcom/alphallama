@@ -1,0 +1,27 @@
+set(TARGET llama-gestalt-l1)
+add_executable(${TARGET} gestalt-l1.cpp)
+target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# the IBQ image decoder (ggml port of the SEED-Voken IBQ decoder, Apache-2.0, see LICENSE-SEED-Voken)
+add_library(gestalt-ibq STATIC ibq.cpp ibq.h gestalt-ibq.cpp gestalt-ibq.h)
+target_link_libraries(gestalt-ibq PUBLIC ggml ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(gestalt-ibq PRIVATE cxx_std_17)
+
+set(TARGET llama-gestalt-ibq-decode)
+add_executable(${TARGET} ibq-decode.cpp)
+target_link_libraries(${TARGET} PRIVATE gestalt-ibq)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+set(TARGET llama-gestalt-cli)
+add_executable(${TARGET} gestalt-cli.cpp gestalt-sampler.cpp gestalt-sampler.h)
+install(TARGETS ${TARGET} RUNTIME)
+target_link_libraries(${TARGET} PRIVATE llama gestalt-ibq ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+set(TARGET llama-gestalt-server)
+add_executable(${TARGET} gestalt-server.cpp gestalt-sampler.cpp gestalt-sampler.h)
+install(TARGETS ${TARGET} RUNTIME)
+target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+target_link_libraries(${TARGET} PRIVATE llama gestalt-ibq cpp-httplib nlohmann ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

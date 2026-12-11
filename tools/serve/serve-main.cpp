@@ -26,6 +26,7 @@
 #include "serve-backend.h"
 #include "serve-intelligence.h"
 #include "serve-autotune.h"
+#include "serve-front.h"
 
 #ifdef ALPHA_HAS_FLASHINFER
 #include "serve-forward.h"
@@ -136,6 +137,8 @@ ALPHA_CUDA_API_C void ggml_cuda_expert_pcache_set_cpu_inline(int enable, int spl
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <map>
+#include <set>
 #include <fstream>
 #include <sstream>
 #include <unordered_set>   // /api/corpus/query union-mode dedup
@@ -672,16 +675,29 @@ static void alpha_auto_profile(const char * model_path, int n_slots, bool np_exp
     // routed experts' mean bits per weight, by size over every *_exps tensor in this file (per-layer quants may be
     // mixed); prompt chunking below keys on it. 0 when this shard has no expert tensors.
     double exp_bpw = 0.0;
+    // Q8_0 routed experts cannot be offloaded (the loader keeps every layer that has one on the GPU, see
+    // llama-model-loader.cpp): the bytes of those layers' experts, and of all experts, in this file
+    size_t exp_bytes_file = 0, q8_layer_exp_bytes = 0;
     {
         double bytes = 0.0, elems = 0.0;
+        std::map<int, size_t> layer_bytes;
+        std::set<int> q8_layers;
         for (int64_t i = 0; i < gguf_get_n_tensors(gc); i++) {
-            if (!strstr(gguf_get_tensor_name(gc, i), "_exps")) continue;
+            const char * name = gguf_get_tensor_name(gc, i);
+            if (!strstr(name, "_exps")) continue;
             const ggml_type t = gguf_get_tensor_type(gc, i);
             const double sz = (double) gguf_get_tensor_size(gc, i);
             bytes += sz;
             elems += sz / (double) ggml_type_size(t) * (double) ggml_blck_size(t);
+            int il = -1;
+            if (sscanf(name, "blk.%d.", &il) == 1) {
+                layer_bytes[il] += (size_t) sz;
+                if (t == GGML_TYPE_Q8_0) q8_layers.insert(il);
+            }
         }
         if (elems > 0.0) exp_bpw = 8.0 * bytes / elems;
+        exp_bytes_file = (size_t) bytes;
+        for (int il : q8_layers) q8_layer_exp_bytes += layer_bytes[il];
     }
     gguf_free(gc);
     const bool is_moe = n_expert > 0;
@@ -723,6 +739,24 @@ static void alpha_auto_profile(const char * model_path, int n_slots, bool np_exp
         const size_t non_expert   = model_bytes - expert_bytes;
         const size_t usable = total_vram > non_expert + 4 * GB ? total_vram - non_expert - 4 * GB : 0;
         pool_frac = expert_bytes ? (double) usable / (double) expert_bytes : 1.0;
+        // Q8_0 experts stay on the GPU whatever the plan says: refuse now, plainly, when they and the rest of the model
+        // cannot fit, instead of announcing an offload the loader then undoes (it would try to put them all on the GPU)
+        if (q8_layer_exp_bytes > 0) {
+            const bool sharded = std::string(model_path).find("-00001-of-") != std::string::npos;
+            const size_t rest = !sharded && model_bytes > exp_bytes_file ? model_bytes - exp_bytes_file : non_expert;
+            const size_t need = rest + q8_layer_exp_bytes + 2 * GB;
+            const double GBd0 = (double) GB;
+            if (need > total_vram) {
+                fprintf(stderr, "[auto] %s: %.1f GB of its routed experts are Q8_0, which expert offload cannot take (they "
+                                "stay on the GPU). With the rest of the model that needs ~%.1f GB on this %.1f GB GPU, so it "
+                                "cannot load. Use a Q6_K or smaller quantization of this model (expert offload supports the "
+                                "K-quants, IQ quants and Q4/Q5 types, not Q8_0), or a GPU with more memory\n",
+                        model_path, q8_layer_exp_bytes / GBd0, need / GBd0, total_vram / GBd0);
+                exit(1);
+            }
+            fprintf(stderr, "[auto] %.1f GB of the routed experts are Q8_0 and stay on the GPU (expert offload cannot take "
+                            "Q8_0); the other experts are offloaded\n", q8_layer_exp_bytes / GBd0);
+        }
     }
     // Device-resolved experts (decode reads experts through a device table; misses are computed by CPU workers and
     // joined through a doorbell) for every MoE that does not fit: faster than the expert cache at every pool size
@@ -904,7 +938,10 @@ struct alpha_ai_validated { const char * sha256; long long size; int sm_major, s
                             // ...and only from this much card memory up (GiB, 0 = any): the 24 GB / 32 GB rows must not catch
                             // a smaller card of the same compute capability (RTX A4500 20 GB, RTX 3060 12 GB are sm_86 like the
                             // 3090; RTX 5080 16 GB is sm_120 like the 5090), whose engine would refuse to start at the row's shape
-                            int vram_min_gib; };
+                            int vram_min_gib;
+                            // speed mode only when asked for (--decode-mode speed / ALPHA_SPEED_MODE=1), never the one-stream
+                            // default: its text is not the fast mode's (false = the default since 2.0.12, see the decode mode)
+                            bool speed_opt_in = false; };
 static const alpha_ai_validated k_ai_validated[] = {
     // speed mode: fast MTP k64 + n-gram lookup K64, 1 stream at 32768 cells (1 x 98304 with K64 verify widths runs out
     // of memory on 24 GB once the workspace is calibrated)
@@ -980,6 +1017,17 @@ static const alpha_ai_validated k_ai_validated[] = {
       "AI_MTP_DRAFT_Q=off AI_CHUNK=256 ALPHA_AI_WS_MIB=900 ALPHA_AI_MTP_K=16 AI_MTP_CHAIN=5 AI_LOOKUP=1 AI_LOOKUP_NMIN=4 "
       "AI_WIDE_EXACT=0",
       "Qwen3.8-27B-UD-Q4_K_M (20 GB sm_86, prompt lookup)", 22, 18 },
+    // Ternary Bonsai 2.5 27B (PrismML Hadamard-folded Q2_0 + MTP head). A bare -m serves it on alphallama-latest with
+    // PrismML's preset; this row applies only with --backend alphainfer, which skips that handoff. AI_MTP_HNORM: the
+    // head's own norm. Fast mode is MTP 3 at 1 x 16384, the measured served shape. Speed mode is opt-in only: prompt
+    // lookup drafts held at 7 (AI_LOOKUP_FASTW / AI_LOOKUP_L0, so lookup rounds stay on the narrow verify kernels) until
+    // a copy is fully accepted, MTP 3 otherwise. Faster on copy-heavy text, the same speed on chat; some texts differ
+    // from fast mode where two tokens are near-tied, and none change with host timing.
+    { "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431", 6232818944LL, 8, 6, 1, 16384, nullptr, 32, nullptr,
+      "AI_LOOKUP=1 AI_MTP_CHAIN=3 AI_LOOKUP_FASTW=7 AI_LOOKUP_L0=7 AI_GRAPH_MAX=64", 1, nullptr, nullptr,
+      // 24 GB cards only (a 24 GB card reports ~23.6 GiB to CUDA): below that the 2-bit verify copy does not fit and the
+      // speed of the path it falls back to is not yet measured
+      "AI_MTP_HNORM=1", "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp (RTX 3090)", 0, 23, /*speed_opt_in=*/ true },
 };
 
 // The row's speed drafter "<dir>/<file>": ALPHA_AI_DRAFTER, else <file> beside the model, else exactly <parent>/<dir>/<file>
@@ -1123,7 +1171,17 @@ static std::string alpha_model_sha256_cached(const char * path, bool lookup_only
     return h;
 }
 
+static const alpha_ai_validated * alpha_auto_alphainfer_row_uncached(const char * model_path);
+// asked twice at start (the PrismML route before the hand-over, then the backend choice): one answer, one background hash
 static const alpha_ai_validated * alpha_auto_alphainfer_row(const char * model_path) {
+    static std::string asked;
+    static const alpha_ai_validated * answer = nullptr;
+    if (model_path && asked == model_path) return answer;
+    answer = alpha_auto_alphainfer_row_uncached(model_path);
+    asked  = model_path ? model_path : "";
+    return answer;
+}
+static const alpha_ai_validated * alpha_auto_alphainfer_row_uncached(const char * model_path) {
     const char * ae = getenv("ALPHA_AUTO");
     if ((ae && atoi(ae) == 0) || !model_path) return nullptr;
 #ifndef GGML_USE_CUDA
@@ -1226,6 +1284,56 @@ static void alpha_apply_default_sampling(const J & body, alphaserve::InferenceRe
     if (absent("top_k")) ireq.top_k = d.top_k;
     if (absent("top_p")) ireq.top_p = d.top_p;
     if (absent("min_p")) ireq.min_p = d.min_p;
+}
+
+// The decode-mode settings as the operator's environment had them, before the routes below fill in their defaults (an
+// explicit env wins over --decode-mode, so the mode served can differ from the one asked for).
+struct alpha_mode_env {
+    std::string asked;                     // --decode-mode / ALPHA_DECODE_MODE ("" = none)
+    std::string k, mtp_mode, dflash2, speed;   // ALPHA_AI_MTP_K, AI_MTP_MODE, AI_DFLASH2, ALPHA_SPEED_MODE ("" = unset)
+};
+static alpha_mode_env alpha_mode_env_now() {
+    auto get = [](const char * n) { const char * v = getenv(n); return std::string(v ? v : ""); };
+    return { get("ALPHA_DECODE_MODE"), get("ALPHA_AI_MTP_K"), get("AI_MTP_MODE"), get("AI_DFLASH2"), get("ALPHA_SPEED_MODE") };
+}
+
+// One line with the decode mode actually served, read from the effective settings after every route has run, and a
+// warning when it is not the one asked for. (Up to 2.0.13 the line printed the mode asked for, so a mode set by
+// ALPHA_AI_MTP_K / AI_MTP_MODE in the environment still logged "fast".) exact_available = false on Flash-Next, whose
+// MTP verify is fast only (its fast MTP is also its speed mode).
+static void alpha_log_served_mode(const alpha_mode_env & op, bool exact_available) {
+    const char * k  = getenv("ALPHA_AI_MTP_K");
+    const char * mm = getenv("AI_MTP_MODE");
+    const char * sm = getenv("ALPHA_SPEED_MODE");
+    const bool   speed = sm && atoi(sm) != 0;
+    std::string served, var;   // var: the setting that decided it
+    if (k && atoi(k) == 0)              { served = "plain"; var = "ALPHA_AI_MTP_K"; }
+    else if (!exact_available)          { served = "speed"; var = "ALPHA_AI_MTP_K"; }
+    else if (getenv("AI_DFLASH2"))      { served = speed ? "speed" : "fast"; var = "AI_DFLASH2"; }
+    else if (mm && strcmp(mm, "exact") == 0) { served = "exact"; var = "AI_MTP_MODE"; }
+    else if (speed)                     { served = "speed"; var = "ALPHA_SPEED_MODE"; }
+    else                                { served = mm && *mm ? mm : "fast"; var = "AI_MTP_MODE"; }
+    const std::string * opv = var == "ALPHA_AI_MTP_K" ? &op.k : var == "AI_MTP_MODE" ? &op.mtp_mode
+                            : var == "AI_DFLASH2" ? &op.dflash2 : &op.speed;
+    const bool from_env = !opv->empty();   // the operator's environment set it, not --decode-mode or a default
+    const bool identical = served == "plain" || served == "exact";
+    fprintf(stderr, "[auto] decode mode served: %s%s%s%s\n", served.c_str(),
+            identical ? " (token-identical to plain greedy)"
+                      : exact_available ? " (not token-identical to plain greedy; --decode-mode exact or plain for that)"
+                                        : " (not token-identical to plain greedy; --decode-mode plain for that)",
+            from_env ? (", set by " + var + "=" + *opv + " in the environment").c_str() : "",
+            op.asked.empty() ? "" : (", asked: " + op.asked).c_str());
+    std::string asked = op.asked;
+    if (!exact_available && asked == "fast") asked = "speed";   // the same setting on Flash-Next
+    if (!asked.empty() && asked != served) {
+        if (asked == "exact" && !exact_available)
+            fprintf(stderr, "[auto] WARNING: decode mode exact is not available for this model (its MTP verify is fast "
+                            "only); serving %s -- use --decode-mode plain for plain greedy\n", served.c_str());
+        else
+            fprintf(stderr, "[auto] WARNING: decode mode %s was asked for, but %s is served: %s=%s%s wins over it\n",
+                    op.asked.c_str(), served.c_str(), var.c_str(), getenv(var.c_str()) ? getenv(var.c_str()) : "",
+                    from_env ? " (set in the environment)" : "");
+    }
 }
 #endif
 
@@ -1437,6 +1545,20 @@ static bool alpha_file_head_contains(const char * path, const char * needle, siz
     return std::search(buf.begin(), buf.begin() + n, needle, needle + nl) != buf.begin() + n;
 }
 
+// why a PrismML PTQ1_0 / PQ2_0 file did not go to AlphaInfer (set by main before the handoff), for the refusal below
+static std::string g_prism_not_ai = "this build has no AlphaInfer";
+
+// PrismML's own tensor types (PTQ1_0 = 143, PQ2_0 = 142): alphallama-latest cannot load them, so a file that did not go
+// to AlphaInfer stops here and names the file that runs
+[[noreturn]] static void alpha_prism_type_refuse(const char * model_path) {
+    fprintf(stderr, "[latest] %s is a PrismML PTQ1_0 / PQ2_0 file: only AlphaInfer runs it, on an NVIDIA card with a "
+                    "validated row (today an RTX 3090-class card: Ampere, 24 GB), and here %s. This card needs the "
+                    "Q2_0 file of the same model instead (for example Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf from "
+                    "huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF: the same weights by value), which the "
+                    "bundled engine runs on any card\n", model_path, g_prism_not_ai.c_str());
+    exit(1);
+}
+
 static void alpha_latest_handoff(const char * model_path, int argc, char ** argv) {
     const char * on = getenv("ALPHA_LATEST");
     if (on && atoi(on) == 0) return;
@@ -1445,11 +1567,7 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
     gguf_context * gc = gguf_init_from_file(model_path, gp);
     if (!gc) {
         // PrismML's own tensor types (PTQ1_0 = 143, PQ2_0 = 142) are unknown to both engines: name the file that runs
-        if (alpha_file_head_contains(model_path, "prism.hadamard.version", 1 << 20)) {
-            fprintf(stderr, "[latest] %s is a PrismML PTQ1_0 / PQ2_0 file, which this release cannot load; use the Q2_0 "
-                            "file of the same model (for example Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf)\n", model_path);
-            exit(1);
-        }
+        if (alpha_file_head_contains(model_path, "prism.hadamard.version", 1 << 20)) alpha_prism_type_refuse(model_path);
         return;   // not a readable GGUF: the normal load reports it
     }
     std::string arch;
@@ -1457,6 +1575,13 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
     // PrismML Hadamard-folded weights (Ternary Bonsai): only alphallama-latest applies the activation transform; the main
     // engine would load the file and compute with unrotated activations (wrong text, no error)
     const bool prism = gguf_find_key(gc, "prism.hadamard.version") >= 0;
+    // this build's reader knows PrismML's own types, but alphallama-latest does not (it fails with "invalid ggml type")
+    if (prism) {
+        for (int64_t i = 0; i < gguf_get_n_tensors(gc); i++) {
+            const ggml_type t = gguf_get_tensor_type(gc, i);
+            if (t == GGML_TYPE_PQ2_0 || t == GGML_TYPE_PTQ1_0) { gguf_free(gc); alpha_prism_type_refuse(model_path); }
+        }
+    }
     int64_t n_vocab = -1;
     { const int64_t k = gguf_find_key(gc, (arch + ".vocab_size").c_str()); if (k >= 0 && gguf_get_kv_type(gc, k) == GGUF_TYPE_UINT32) n_vocab = gguf_get_val_u32(gc, k); }
     bool mtp = false;
@@ -1464,10 +1589,13 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
     gguf_free(gc);
     if (arch.empty() || (llama_model_arch_supported(arch.c_str()) && !prism)) return;
 
+    // Gestalt (a discrete-diffusion model) is served by its own engine server, alphallama-gestalt, built with alphallama-latest
+    const bool gestalt = arch == "gestalt";
+    const std::string engine = gestalt ? "alphallama-gestalt" : "alphallama-latest";
 #if defined(_WIN32)
-    const std::string exe = alpha_self_dir(argv) + "\\alphallama-latest.exe";
+    const std::string exe = alpha_self_dir(argv) + "\\" + engine + ".exe";
 #else
-    const std::string exe = alpha_self_dir(argv) + "/alphallama-latest";
+    const std::string exe = alpha_self_dir(argv) + "/" + engine;
 #endif
     struct stat st;
     if (stat(exe.c_str(), &st) != 0) {
@@ -1475,19 +1603,42 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
             fprintf(stderr, "[latest] '%s' uses PrismML Hadamard-folded weights, which only alphallama-latest runs, and it is not installed next to this binary\n", model_path);
             exit(1);
         }
-        fprintf(stderr, "[latest] architecture '%s' is not supported by this engine, and alphallama-latest is not installed next to it\n", arch.c_str());
+        if (gestalt) {   // the main engine cannot run it either; only Linux packages carry alphallama-gestalt for now
+            fprintf(stderr, "[latest] '%s' is a Gestalt model, which only alphallama-gestalt serves, and it is not installed next to this binary"
+                            " (image generation is in the Linux packages only for now)"
+                            "\n", model_path);
+            exit(1);
+        }
+        fprintf(stderr, "[latest] architecture '%s' is not supported by this engine, and %s is not installed next to it\n", arch.c_str(), engine.c_str());
         return;
     }
 
     // AlphaServe-only flags (all take a value); --ubatch is -ub there
     static const char * own[] = { "--backend", "--backend-url", "--backend-key", "--corpus-dir", "--redis-kv", "--deltanet-state",
-                                  "--decode-mode", "--ubatch-prefill", "--auto-threshold", "--marlin-dir" };
+                                  "--decode-mode", "--ubatch-prefill", "--auto-threshold", "--marlin-dir", "--gpus" };
     std::vector<std::string> args = { exe };
+    // the card choice is alphallama-latest's (ALPHA_GPUS: auto, or the cards --gpus named); -dev / --device given by the
+    // user wins over both
+    setenv("ALPHA_GPUS", "auto", 0);
     auto given = [&](std::initializer_list<const char *> names) {
         for (const auto & a : args) for (const char * n : names) if (a == n) return true;
         return false;
     };
+    // the Gestalt engine server takes only these (each with a value, except --no-fa)
+    static const char * gestalt_flags[] = { "-m", "--model", "--host", "--port", "-ngl", "--n-gpu-layers", "-t", "--threads",
+                                            "--ibq", "--ibq-python", "--queue-timeout", "--max-prompt-tokens" };
     for (int i = 1; i < argc; i++) {
+        if (gestalt) {
+            bool keep = strcmp(argv[i], "--no-fa") == 0;
+            for (const char * f : gestalt_flags) keep = keep || strcmp(argv[i], f) == 0;
+            if (!keep) {
+                fprintf(stderr, "[latest] %s does not apply to alphallama-gestalt, ignored\n", argv[i]);
+                continue;
+            }
+            args.push_back(argv[i]);
+            if (strcmp(argv[i], "--no-fa") != 0 && i + 1 < argc) args.push_back(argv[++i]);
+            continue;
+        }
         bool drop = false;
         for (const char * o : own) drop = drop || strcmp(argv[i], o) == 0;
         if (drop) {
@@ -1498,7 +1649,7 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
         args.push_back(strcmp(argv[i], "--ubatch") == 0 ? "-ub" : argv[i]);
     }
     if (prism) {
-        // PrismML's consumer-card preset, as measured for Ternary Bonsai 2.5 27B (RTX 3090): full offload, flash
+        // PrismML's consumer-card preset for Ternary Bonsai 2.5 27B: full offload, flash
         // attention, 16K context, f16 KV, and the model's own MTP head at depth 3 when the file has one
         if (!given({ "-np", "--parallel" }))           { args.push_back("-np"); args.push_back("1"); }
         if (!given({ "-c", "--ctx-size" }))            { args.push_back("-c"); args.push_back("16384"); }
@@ -1508,11 +1659,11 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
             for (const char * a : { "--spec-type", "draft-mtp", "--spec-draft-n-min", "0", "--spec-draft-n-max", "3", "--spec-draft-p-min", "0" }) args.push_back(a);
         }
     }
-    if (!given({ "-np", "--parallel" }))               { args.push_back("-np"); args.push_back("1"); }
+    if (!gestalt && !given({ "-np", "--parallel" }))   { args.push_back("-np"); args.push_back("1"); }
     size_t ctx_default = 0;   // index of the default context size in args, 0 if the user gave one
-    if (!given({ "-c", "--ctx-size" }))                { args.push_back("-c"); args.push_back("32768"); ctx_default = args.size() - 1; }
+    if (!gestalt && !given({ "-c", "--ctx-size" }))    { args.push_back("-c"); args.push_back("32768"); ctx_default = args.size() - 1; }
     // the rest is the profile measured for Inkling-2-Mini; a PrismML model keeps the preset above
-    if (!prism) {
+    if (!prism && !gestalt) {
     if (!given({ "-ctk", "--cache-type-k" }))          { args.push_back("-ctk"); args.push_back("q8_0"); }
     if (!given({ "-ctv", "--cache-type-v" }))          { args.push_back("-ctv"); args.push_back("q8_0"); }
     if (!given({ "-fitt", "--fit-target" }))           { args.push_back("-fitt"); args.push_back("512"); }
@@ -1543,7 +1694,7 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
 
     std::string line;
     for (const auto & a : args) line += (line.empty() ? "" : " ") + a;
-    fprintf(stderr, "[latest] architecture '%s' -> alphallama-latest (ALPHA_LATEST=0 disables)\n[latest] %s\n", arch.c_str(), line.c_str());
+    fprintf(stderr, "[latest] architecture '%s' -> %s (ALPHA_LATEST=0 disables)\n[latest] %s\n", arch.c_str(), engine.c_str(), line.c_str());
     fflush(stderr); fflush(stdout);
 #if defined(_WIN32)
     // no exec on Windows: run it in this console, wait, and exit with its code. It runs in a kill-on-close job, so
@@ -1590,7 +1741,55 @@ static void alpha_latest_handoff(const char * model_path, int argc, char ** argv
 #endif
 }
 
+// the usage text: -h / --help prints it on stdout; starting without a model prints it on stderr
+static void alpha_print_usage(FILE * out) {
+    fprintf(out,
+        "Usage:\n"
+        "  Single user:  alphallama-serve -m model.gguf\n"
+        "  Multi user:   alphallama-serve -m model.gguf -np 8\n"
+        "  Marlin INT4:  alphallama-serve -m fp16.gguf --marlin-dir /path -np 8\n"
+        "\n"
+        "Backends (auto-selected by model format + slot count):\n"
+        "  Any GGUF + 1 slot        → ggml native (fastest single-user)\n"
+        "  FP16/BF16 GGUF + 2+ slots → FlashInfer (batched paged attention; NEOX rope;\n"
+        "                             CUDA graphs gated to single-seq decode)\n"
+        "  Quantized GGUF + 2+ slots → local (ggml) — FI Q4_K dequant not yet fixed\n"
+        "  AWQ INT4 (--marlin-dir)  → Marlin W4A16 (Tensor Core INT4)\n"
+        "\n"
+        "  Override: --backend ggml|fi|sglang|vllm|auto   (--backend ggml forces local)\n"
+        "\n"
+        "Flags:\n"
+        "  -m MODEL              Model file (GGUF)\n"
+        "  -np N                 Number of slots/users (default: 4)\n"
+        "  --backend TYPE        Override: ggml, fi, sglang, vllm, auto\n"
+        "  --marlin-dir DIR      AWQ INT4 weights (Marlin format)\n"
+        "  --backend-url URL     Remote server URL (for sglang/vllm/auto)\n"
+        "\n"
+        "Arch-first AWQ routing (-m <hf-awq-dir> with default/auto backend):\n"
+        "  loadable arch + fits VRAM  → SGLang proxy (set ALPHA_SGLANG_URL / ALPHA_VLLM_URL;\n"
+        "                               ALPHA_ROUTE_AWQ_BACKEND=vllm to prefer vLLM)\n"
+        "  blocked arch or no-fit     → refuses with guidance (use the GGUF on local engine;\n"
+        "                               blocklist via ALPHA_ROUTE_BLOCKED_ARCHS)\n"
+        "  --backend-key KEY     Optional API key for remote backend\n"
+        "  --auto-threshold N    Auto mode: local for <=N active slots (default: 2)\n"
+        "  --corpus-dir DIR      Enable intelligence layer (BM25 + NER retrieval)\n"
+        "  --redis-kv HOST:PORT  Enable Redis KV cache (cross-session prefix reuse)\n"
+        "  --port PORT           HTTP port (default: 8080)\n"
+        "  --host HOST           Bind address (default: 127.0.0.1; 0.0.0.0 to serve a network)\n"
+        "  --api-key KEY         Require 'Authorization: Bearer KEY' (or X-Api-Key) on every route but /health\n"
+        "  --api-key-file FILE   Same, key read from the first line of FILE (env: ALPHA_API_KEY)\n"
+        "  -np N                 Number of local slots (default: 4)\n"
+        "  -ngl N                GPU layers (default: 99)\n"
+        "  -c N                  Context per slot (default: 2048)\n"
+        "  -t N / -tb N          CPU threads for decode / prompt (default: one per physical core\n"
+        "                        without a GPU; the library default with one)\n"
+    );
+}
+
 int main(int argc, char ** argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { alpha_print_usage(stdout); return 0; }
+    }
     // Engine identity banner: alphallama and alphallama-serve are different engines with different speed and
     // endpoints; announce which one is running.
     fprintf(stderr,
@@ -1614,6 +1813,16 @@ int main(int argc, char ** argv) {
 #if !defined(_WIN32)
     signal(SIGPIPE, SIG_IGN);   // Windows has no SIGPIPE; a closed socket surfaces as a send() error
 #endif
+    // --models name=model,...: a front on this port, one engine process per model (serve-front.cpp)
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--models") == 0) {
+#if defined(_WIN32)
+            return alpha_front_main(argc, argv, alpha_self_dir(argv) + "\\alphallama-serve.exe");
+#else
+            return alpha_front_main(argc, argv, alpha_self_dir(argv) + "/alphallama-serve");
+#endif
+        }
+    }
     // Parse args
     const char * model_path = nullptr;
     const char * host = "127.0.0.1";   // loopback by default; --host 0.0.0.0 (with --api-key) to serve a network
@@ -1693,6 +1902,9 @@ int main(int argc, char ** argv) {
         else if (strcmp(argv[i], "--decode-mode") == 0 && i + 1 < argc) {   // speed (default for one stream) | fast | exact | plain
             setenv("ALPHA_DECODE_MODE", argv[++i], 1);
         }
+        else if (strcmp(argv[i], "--gpus") == 0 && i + 1 < argc) {   // the cards to use: 0,1 | 1 (default: chosen automatically)
+            setenv("ALPHA_GPUS", argv[++i], 1);
+        }
         else if (strcmp(argv[i], "--reasoning-budget-message") == 0 && i + 1 < argc) {
             g_reasoning_budget_msg = argv[++i];
         }
@@ -1708,9 +1920,48 @@ int main(int argc, char ** argv) {
         // --marlin-dir is parsed separately (see marlin_dir variable below)
     }
 
+    // Ternary Bonsai (PrismML Hadamard-folded weights) on a card AlphaInfer has a validated row for runs on AlphaInfer by
+    // default; any other card, an explicit --backend, or ALPHA_BONSAI_LATEST=1 keeps it on the bundled alphallama-latest
+    // engine (the main engine would give wrong output on these files)
+    bool ai_bonsai = false;
+#ifdef ALPHA_HAS_ALPHAINFER
+    if (model_path) {
+        bool backend_given = false;
+        for (int i = 1; i < argc; i++) backend_given = backend_given || strcmp(argv[i], "--backend") == 0;
+        const char * keep = getenv("ALPHA_BONSAI_LATEST");
+        // the row check opens the CUDA driver, so a --gpus choice is applied before it; several cards stay with
+        // alphallama-latest, which splits a model over them
+        const char * g = getenv("ALPHA_GPUS");
+        const bool many = g && *g && (strchr(g, ',') || strcmp(g, "all") == 0);
+        const bool prism_file = !backend_given && !(keep && atoi(keep) != 0) && !many &&
+                                alpha_file_head_contains(model_path, "prism.hadamard.version", 1 << 20);
+        if (prism_file && g && *g && strcmp(g, "auto") != 0) setenv("CUDA_VISIBLE_DEVICES", g, 1);
+        if (prism_file && alpha_auto_alphainfer_row(model_path)) {
+            ai_bonsai = true;
+            fprintf(stderr, "[auto] %s: PrismML model with an AlphaInfer row for this card: served by AlphaInfer "
+                            "(ALPHA_BONSAI_LATEST=1 uses the bundled alphallama-latest engine)\n", model_path);
+        }
+        g_prism_not_ai = backend_given ? "--backend chose another engine"
+                       : (keep && atoi(keep) != 0) ? "ALPHA_BONSAI_LATEST=1 chose the bundled engine"
+                       : many ? "several cards were asked for (AlphaInfer runs on one)"
+                       : "this card has no AlphaInfer row for this file (or no NVIDIA card was found)";
+    }
+#endif
     // a model whose architecture this engine does not know goes to alphallama-latest (does not return when it does)
-    if (model_path && (strcmp(backend_str, "local") == 0 || strcmp(backend_str, "auto") == 0)) {
+    if (model_path && !ai_bonsai && (strcmp(backend_str, "local") == 0 || strcmp(backend_str, "auto") == 0)) {
         alpha_latest_handoff(model_path, argc, argv);
+    }
+    // this engine runs on one card: --gpus N picks it (before anything opens the CUDA driver); a list keeps its first
+    if (const char * g = getenv("ALPHA_GPUS"); g && *g && strcmp(g, "auto") != 0 && strcmp(g, "all") != 0) {
+        std::string first(g);
+        first = first.substr(0, first.find(','));
+        if (strchr(g, ',')) {
+            fprintf(stderr, "[gpus] --gpus %s: this engine runs on one card; using card %s (alphallama-latest models split "
+                            "over several)\n", g, first.c_str());
+        } else {
+            fprintf(stderr, "[gpus] --gpus %s: running on card %s\n", g, first.c_str());
+        }
+        setenv("CUDA_VISIBLE_DEVICES", first.c_str(), 1);
     }
 
     enum BackendMode { MODE_LOCAL, MODE_SGLANG, MODE_VLLM, MODE_AUTO, MODE_FLASHINFER, MODE_ALPHAINFER };
@@ -1872,6 +2123,8 @@ int main(int argc, char ** argv) {
 
     bool decode_mode_applied = false;   // a validated AlphaInfer row or the Flash-Next route read --decode-mode / ALPHA_SPEED_MODE
 #ifdef ALPHA_HAS_ALPHAINFER
+    // the mode asked for and the operator's own mode settings, before the routes below rewrite or fill them in
+    const alpha_mode_env dm_asked = alpha_mode_env_now();
     // An explicit `--backend alphainfer` still takes the validated row's mode / speed mode / shape; otherwise an
     // "exact" row would get the library's dense default (fast). Any other explicit backend skips the row.
     if (const alpha_ai_validated * air = (explicit_backend && mode != MODE_ALPHAINFER) ? nullptr : alpha_auto_alphainfer_row(model_path)) {
@@ -1900,7 +2153,9 @@ int main(int argc, char ** argv) {
                 // not by default on a drafter row: the 27B's DFlash2 speed mode (1 x 131072) ran out of GPU memory at
                 // the 12th copy-heavy request with thinking on, on 2.0.10 as on 2.0.11 (RTX 3090, 2026-11-25); asking for
                 // it (--decode-mode speed, ALPHA_SPEED_MODE=1) still works
-                if (tuned && !air->speed_drafter) {
+                if (tuned && !air->speed_drafter && air->speed_opt_in) {
+                    fprintf(stderr, "[auto] speed mode: opt-in on this model (--decode-mode speed); serving its fast decode\n");
+                } else if (tuned && !air->speed_drafter) {
                     setenv("ALPHA_SPEED_MODE", "1", 1);
                     fprintf(stderr, "[auto] speed mode: the default for one stream on this model (--decode-mode fast keeps "
                                     "the row's %d-stream shape)\n", air->n_streams);
@@ -1924,8 +2179,7 @@ int main(int argc, char ** argv) {
             }
             else if (mode_s == "exact") setenv("AI_MTP_MODE", "exact", /*overwrite=*/ 0);
             else                        setenv("AI_MTP_MODE", "fast", /*overwrite=*/ 0);
-            fprintf(stderr, "[auto] decode mode: %s%s\n", mode_s.c_str(),
-                    mode_s == "fast" ? " (not token-identical to plain greedy; --decode-mode exact or plain for that)" : "");
+            // the mode actually served is logged once the row's env is applied (an explicit env may override this one)
             // a retrained draft head beside the model: loaded in every mode (drafts are verified); fast decode, not
             // speed mode (which has its own tuning), defaults to the depth measured for it
             const alpha_ai_mtp_head * hr = alpha_ai_head_row(air->sha256);
@@ -2013,6 +2267,7 @@ int main(int argc, char ** argv) {
             }
             fprintf(stderr, "[auto] row env %s\n", air->env);
         }
+        alpha_log_served_mode(dm_asked, /*exact_available=*/ true);
         fprintf(stderr, "[auto] validated for AlphaInfer: %s\n", air->what);
         fprintf(stderr, "[auto] AlphaInfer-validated model on this GPU -> AlphaInfer backend, %d streams x %d cells%s (--backend local or ALPHA_AUTO=0 keeps the built-in engine)\n",
                 n_slots, n_ctx / (n_slots > 0 ? n_slots : 1), getenv("AI_DFLASH2") ? ", DFlash2 drafter" : "");
@@ -2023,12 +2278,8 @@ int main(int argc, char ** argv) {
         {   // decode mode (see the validated rows above): Flash-Next's MTP is fast verify only; plain turns it off
             const char * dm = getenv("ALPHA_DECODE_MODE");
             if (dm && strcmp(dm, "plain") == 0) setenv("ALPHA_AI_MTP_K", "0", /*overwrite=*/ 0);
-            else if (dm && strcmp(dm, "exact") == 0)
-                fprintf(stderr, "[auto] decode mode exact: not available for this model (its MTP verify is fast only); "
-                                "serving fast -- use --decode-mode plain for plain greedy\n");
-            else if (!dm || !*dm || strcmp(dm, "speed") == 0)   // the default; Flash-Next has no separate speed tuning
-                fprintf(stderr, "[auto] decode mode: speed (Flash-Next's fastest setting is its fast MTP; not token-identical "
-                                "to plain greedy -- --decode-mode plain for that)\n");
+            // exact is not available here (its MTP verify is fast only); the served mode is logged below, with a warning
+            // when it is not the one asked for
         }
         if (!np_explicit)  n_slots = 1;       // qwen4exp serves one sequence
         if (!ctx_explicit) n_ctx   = 32768;
@@ -2076,6 +2327,7 @@ int main(int argc, char ** argv) {
             if (card16 || card32) setenv("AI_Q4X_LEND", "1", /*overwrite=*/ 0);
             if (atoi(getenv("ALPHA_AI_MTP_K")) > 0) setenv("AI_Q4X_MTP_MINP", "0.5", /*overwrite=*/ 0);
         }
+        alpha_log_served_mode(dm_asked, /*exact_available=*/ false);
         if (!getenv("ALPHA_DRE_PROFILE") && !getenv("AI_Q4X_PROFILE")) {
             const std::string prof = alpha_q4x_find(model_path, /*profile=*/ true);
             if (!prof.empty()) setenv("ALPHA_DRE_PROFILE", prof.c_str(), 1);
@@ -2174,47 +2426,7 @@ int main(int argc, char ** argv) {
     bool need_model = (need_local || need_flashinfer || mode == MODE_ALPHAINFER);
 
     if (need_model && !model_path) {
-        fprintf(stderr,
-            "Usage:\n"
-            "  Single user:  alphallama-serve -m model.gguf\n"
-            "  Multi user:   alphallama-serve -m model.gguf -np 8\n"
-            "  Marlin INT4:  alphallama-serve -m fp16.gguf --marlin-dir /path -np 8\n"
-            "\n"
-            "Backends (auto-selected by model format + slot count):\n"
-            "  Any GGUF + 1 slot        → ggml native (fastest single-user)\n"
-            "  FP16/BF16 GGUF + 2+ slots → FlashInfer (batched paged attention; NEOX rope;\n"
-            "                             CUDA graphs gated to single-seq decode)\n"
-            "  Quantized GGUF + 2+ slots → local (ggml) — FI Q4_K dequant not yet fixed\n"
-            "  AWQ INT4 (--marlin-dir)  → Marlin W4A16 (Tensor Core INT4)\n"
-            "\n"
-            "  Override: --backend ggml|fi|sglang|vllm|auto   (--backend ggml forces local)\n"
-            "\n"
-            "Flags:\n"
-            "  -m MODEL              Model file (GGUF)\n"
-            "  -np N                 Number of slots/users (default: 4)\n"
-            "  --backend TYPE        Override: ggml, fi, sglang, vllm, auto\n"
-            "  --marlin-dir DIR      AWQ INT4 weights (Marlin format)\n"
-            "  --backend-url URL     Remote server URL (for sglang/vllm/auto)\n"
-            "\n"
-            "Arch-first AWQ routing (-m <hf-awq-dir> with default/auto backend):\n"
-            "  loadable arch + fits VRAM  → SGLang proxy (set ALPHA_SGLANG_URL / ALPHA_VLLM_URL;\n"
-            "                               ALPHA_ROUTE_AWQ_BACKEND=vllm to prefer vLLM)\n"
-            "  blocked arch or no-fit     → refuses with guidance (use the GGUF on local engine;\n"
-            "                               blocklist via ALPHA_ROUTE_BLOCKED_ARCHS)\n"
-            "  --backend-key KEY     Optional API key for remote backend\n"
-            "  --auto-threshold N    Auto mode: local for <=N active slots (default: 2)\n"
-            "  --corpus-dir DIR      Enable intelligence layer (BM25 + NER retrieval)\n"
-            "  --redis-kv HOST:PORT  Enable Redis KV cache (cross-session prefix reuse)\n"
-            "  --port PORT           HTTP port (default: 8080)\n"
-            "  --host HOST           Bind address (default: 127.0.0.1; 0.0.0.0 to serve a network)\n"
-            "  --api-key KEY         Require 'Authorization: Bearer KEY' (or X-Api-Key) on every route but /health\n"
-            "  --api-key-file FILE   Same, key read from the first line of FILE (env: ALPHA_API_KEY)\n"
-            "  -np N                 Number of local slots (default: 4)\n"
-            "  -ngl N                GPU layers (default: 99)\n"
-            "  -c N                  Context per slot (default: 2048)\n"
-            "  -t N / -tb N          CPU threads for decode / prompt (default: one per physical core\n"
-            "                        without a GPU; the library default with one)\n"
-        );
+        alpha_print_usage(stderr);
         return 1;
     }
 
@@ -4508,10 +4720,27 @@ int main(int argc, char ** argv) {
 
     alpha_env_audit();
 
+    // Bind before starting: the library's default SO_REUSEPORT lets a second server bind a port another process still
+    // listens on, and the kernel then splits connections between the two (requests reach the old server, or none if
+    // it is shutting down). Plain address reuse refuses a live listener, so a taken port is an error here, not a
+    // server that prints READY and never answers.
+    http.set_socket_options([](socket_t sock) {
+#ifdef _WIN32
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
+        httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+    });
+    if (!http.bind_to_port(host, port)) {
+        fprintf(stderr, "[serve] ERROR: cannot listen on %s:%d -- the port is in use by another program (or a server "
+                        "still shutting down) or the address is not available; stop it or choose another --port\n", host, port);
+        fflush(stderr);
+        std::_Exit(1);   // engine and scheduler threads are already running: no unwinding
+    }
     // Start HTTP server in background thread
     std::thread http_thread([&]() {
         fprintf(stderr, "[serve] HTTP server listening on %s:%d\n", host, port);
-        http.listen(host, port);
+        http.listen_after_bind();
     });
 
     // ALPHA_SERVE_WARMUP (default on in local mode; =0 disables): one short greedy request through the real engine

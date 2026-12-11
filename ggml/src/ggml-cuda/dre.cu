@@ -353,12 +353,42 @@ static char * dre_make_arena(char * lo, size_t len) {
             while (fgets(line, sizeof(line), mf)) if (sscanf(line, "MemAvailable: %lld kB", &avail_kb) == 1) break;
             fclose(mf);
         }
+        // in a container /proc/meminfo shows the host: a cgroup memory limit caps what the copy may use (the limit less
+        // the anonymous memory already in use; the copy displaces page cache, so file pages count as free). Without
+        // this, a 24 GB copy into a 32 GB container fills it and the kernel thrashes the model's own page cache.
+        long long cg_limit = -1, cg_anon = 0;
+        if (FILE * f = fopen("/sys/fs/cgroup/memory.max", "r")) {   // cgroup v2
+            char v[32] = {};
+            if (fscanf(f, "%31s", v) == 1 && strcmp(v, "max") != 0) cg_limit = atoll(v);
+            fclose(f);
+            if (FILE * s = fopen("/sys/fs/cgroup/memory.stat", "r")) {
+                char k[64]; long long x;
+                while (fscanf(s, "%63s %lld", k, &x) == 2) if (strcmp(k, "anon") == 0) { cg_anon = x; break; }
+                fclose(s);
+            }
+        } else if (FILE * f1 = fopen("/sys/fs/cgroup/memory/memory.limit_in_bytes", "r")) {   // cgroup v1
+            long long v = -1;
+            if (fscanf(f1, "%lld", &v) == 1 && v > 0 && v < (1LL << 60)) cg_limit = v;
+            fclose(f1);
+            if (FILE * s = fopen("/sys/fs/cgroup/memory/memory.stat", "r")) {
+                char k[64]; long long x;
+                while (fscanf(s, "%63s %lld", k, &x) == 2) if (strcmp(k, "total_rss") == 0 || strcmp(k, "rss") == 0) { cg_anon = x; break; }
+                fclose(s);
+            }
+        }
+        if (cg_limit > 0) {
+            const long long cg_kb = std::max(0LL, cg_limit - cg_anon) >> 10;
+            if (cg_kb < avail_kb) avail_kb = cg_kb;
+        }
         const long long need_kb = (long long) (len >> 10) + (8LL << 20);   // + 8 GB headroom
         if (avail_kb < need_kb) {
-            fprintf(stderr, "[dre] arena: skipped (%.1f GB available, %.1f GB needed)\n", avail_kb / 1048576.0, need_kb / 1048576.0);
+            fprintf(stderr, "[dre] arena: skipped (%.1f GB available%s, %.1f GB needed)\n", avail_kb / 1048576.0,
+                    cg_limit > 0 ? " within the cgroup memory limit" : "", need_kb / 1048576.0);
             return nullptr;
         }
     }
+    fprintf(stderr, "[dre] arena: copying %.1f GB of host experts into RAM (one time, at load; ALPHA_DRE_ARENA=0 skips it)\n",
+            len / 1073741824.0);
     const auto t0 = std::chrono::steady_clock::now();
     void * a = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (a == MAP_FAILED) { fprintf(stderr, "[dre] arena: mmap of %.1f GB failed\n", len / 1073741824.0); return nullptr; }
@@ -1570,6 +1600,26 @@ static std::vector<int> dre_cpu_auto_list() {
     else if (!prim.empty() && prim.size() > 2) prim.pop_back();
     out = prim;
     out.insert(out.end(), eff.begin(), eff.end());
+    // a cgroup CPU quota (a container: the affinity mask can show the host's CPUs while the quota allows a few): no more
+    // pool threads than the quota leaves after the launch and dispatch threads
+    long quota = -1, period = 0;
+    if (FILE * f = fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        char q[32] = {};
+        if (fscanf(f, "%31s %ld", q, &period) == 2 && strcmp(q, "max") != 0) quota = atol(q);
+        fclose(f);
+    } else if (FILE * fq = fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
+        if (fscanf(fq, "%ld", &quota) != 1) quota = -1;
+        fclose(fq);
+        if (FILE * fp = fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) { if (fscanf(fp, "%ld", &period) != 1) period = 0; fclose(fp); }
+    }
+    if (quota > 0 && period > 0) {
+        const int q = (int) std::max<long>(1, (quota + period - 1) / period);
+        const size_t cap = (size_t) std::max(2, q - 2);
+        if (out.size() > cap) {
+            out.resize(cap);
+            fprintf(stderr, "[dre] CPU quota %d cpus (cgroup): the miss pool uses %zu threads\n", q, cap);
+        }
+    }
 #endif
     return out;
 }

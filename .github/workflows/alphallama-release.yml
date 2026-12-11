@@ -95,6 +95,8 @@ jobs:
             echo "bundled: CUDA runtime, cuBLAS, cuBLASLt (NVIDIA CUDA Toolkit EULA, licenses/NVIDIA-CUDA-EULA.txt)"
             echo "needs: NVIDIA driver 525 or newer (570 or newer for RTX 20-series, which runs from PTX, and RTX 50-series), glibc 2.35 or newer"
           } > "$R/BUILD_INFO"
+          # the Gestalt engine and its licence are in, no Python and nothing of the Gestalt authors' repository
+          bash scripts/check-gestalt-package.sh "$R" .
           cd dist
           tar -cf - "$N" | zstd -T0 -19 -q > "$N.tar.zst"
           sha256sum "$N.tar.zst" > "$N.tar.zst.sha256"
@@ -199,7 +201,8 @@ jobs:
             "needs: NVIDIA driver ${{ matrix.driver }}, Windows 10 or 11 x64"
           ) | Set-Content "$r\BUILD_INFO"
           Push-Location dist; 7z a -tzip -mx=5 "$n.zip" $n | Out-Null; $c = $LASTEXITCODE; Pop-Location; if ($c) { throw "7z failed ($c)" }   # Compress-Archive ran out of memory on the CUDA 12.4 package
-          "$((Get-FileHash "dist\$n.zip" -Algorithm SHA256).Hash.ToLower())  $n.zip" | Set-Content "dist\$n.zip.sha256"
+          # LF and no BOM, so `sha256sum -c` reads it on Linux and macOS too (Set-Content writes CRLF)
+          [IO.File]::WriteAllText("$PWD\dist\$n.zip.sha256", "$((Get-FileHash "dist\$n.zip" -Algorithm SHA256).Hash.ToLower())  $n.zip`n")
 
       - uses: actions/upload-artifact@v4
         with:
@@ -302,7 +305,8 @@ jobs:
             "needs: Windows 10 or 11, ${{ matrix.arch }}"
           ) | Set-Content "$r\BUILD_INFO"
           Push-Location dist; 7z a -tzip -mx=5 "$n.zip" $n | Out-Null; $c = $LASTEXITCODE; Pop-Location; if ($c) { throw "7z failed ($c)" }   # Compress-Archive ran out of memory on the CUDA 12.4 package
-          "$((Get-FileHash "dist\$n.zip" -Algorithm SHA256).Hash.ToLower())  $n.zip" | Set-Content "dist\$n.zip.sha256"
+          # LF and no BOM, so `sha256sum -c` reads it on Linux and macOS too (Set-Content writes CRLF)
+          [IO.File]::WriteAllText("$PWD\dist\$n.zip.sha256", "$((Get-FileHash "dist\$n.zip" -Algorithm SHA256).Hash.ToLower())  $n.zip`n")
 
       - uses: actions/upload-artifact@v4
         with:

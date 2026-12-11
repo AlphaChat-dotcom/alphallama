@@ -69,6 +69,8 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_PTQ1_0:   // [ALPHA_TERN_MMQ]
+        case GGML_TYPE_PQ2_0:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -201,6 +203,8 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
     switch (type) {
         case GGML_TYPE_Q1_0:    return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_Q2_0:    return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_PTQ1_0:  return MMQ_DP4A_TXS_Q8_0;   // [ALPHA_TERN_MMQ]
+        case GGML_TYPE_PQ2_0:   return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_Q4_0:    return MMQ_DP4A_TXS_Q4_0;
         case GGML_TYPE_Q4_1:    return MMQ_DP4A_TXS_Q4_1;
         case GGML_TYPE_Q5_0:    return MMQ_DP4A_TXS_Q8_0;
@@ -248,6 +252,8 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_Q2_0:    return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_PTQ1_0:  return MMQ_MMA_TILE_X_K_Q8_0;   // [ALPHA_TERN_MMQ]
+        case GGML_TYPE_PQ2_0:   return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_Q4_0:    return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_Q4_1:    return MMQ_MMA_TILE_X_K_Q8_1;
         case GGML_TYPE_Q5_0:    return MMQ_MMA_TILE_X_K_Q8_0;
@@ -479,6 +485,179 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
         x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + ksx] = bxi->d;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+}
+
+// [ALPHA_TERN_MMQ] PrismML PTQ1_0 (28 B / 128: qs[24] of 5 trits, qh[2] of 4 trits, fp16 d at byte 26) and PQ2_0
+// (34 B / 128: fp16 d, 32 B of 2-bit codes c -> c - 1), unpacked to int8 into the Q8_0 tile with the block scale repeated
+// for its four 32-value sub-blocks. One thread per 32-value sub-block: 8 ints of 4 values each.
+static __device__ __forceinline__ int tern_mmq_ptq_val(const uint8_t * b, const int e) {
+    int k, n;
+    if (e < 80)       { k = e % 16;             n = e / 16; }
+    else if (e < 120) { k = 16 + (e - 80) % 8;  n = (e - 80) / 8; }
+    else              { k = 24 + (e - 120) % 2; n = (e - 120) / 2; }
+    const int p = n == 0 ? 1 : n == 1 ? 3 : n == 2 ? 9 : n == 3 ? 27 : 81;
+    const uint8_t q = (uint8_t) (b[k] * p);
+    return (int) ((((uint16_t) q * 3) >> 8)) - 1;
+}
+
+template <int mmq_y, bool need_check, bool PTQ> static __device__ __forceinline__ void load_tiles_tern(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int nwarps = mmq_get_nwarps_device();
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, mmq_y);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    constexpr int bsz = PTQ ? 28 : 34;
+    constexpr int blocks_per_iter = MMQ_ITER_K / 128;                 // 2
+    constexpr int threads_per_row = blocks_per_iter * 4;              // 8 sub-blocks of 32
+    constexpr int nrows = warp_size / threads_per_row;
+    constexpr int scale_entries_per_row = threads_per_row;
+
+    const int txi = threadIdx.x % threads_per_row;
+    const int kbx = txi / 4;
+    const int sb  = txi % 4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const uint8_t * b = (const uint8_t *) x + ((int64_t) kbx0 + (int64_t) i*stride + kbx) * bsz;
+        const int dst_offset = kbx*(4*QI8_0) + sb*QI8_0;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            int q;
+            if (PTQ) {
+                q = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) q |= (tern_mmq_ptq_val(b, sb*32 + g*4 + j) & 0xFF) << (8*j);
+            } else {
+                const int c = b[2 + sb*8 + g];
+                const int spread = (c & 3) | ((c & 0x0C) << 6) | ((c & 0x30) << 12) | ((c & 0xC0) << 18);
+                q = __vsub4(spread, 0x01010101);
+            }
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + dst_offset + g] = q;
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + dst_offset + g] = q;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
+    }
+
+    const int ksx = threadIdx.x % scale_entries_per_row;
+    const int scale_block = ksx / 4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const uint8_t * b = (const uint8_t *) x + ((int64_t) kbx0 + (int64_t) i*stride + scale_block) * bsz;
+        const float d = __half2float(*(const half *) (b + (PTQ ? 26 : 0)));
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + ksx] = d;
+#else
+        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + ksx] = d;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
+// PTQ1_0, word-wise (b6q: the element-wise loader made MMQ 85% of prefill at ~65 TOPS). Thread per block: 7 word
+// loads; one 32-bit multiply steps two bytes' trit streams at once (16-bit lanes); trit n of bytes 4i..4i+3 is four
+// consecutive elements = one Q8_0-tile int: bytes 0..15 -> int i + 4n, bytes 16..23 -> int 20 + (i - 4) + 2n,
+// qh bytes 24, 25 -> element pairs (120 + 2n, 121 + 2n), two pairs per int (ints 30, 31).
+static __device__ __forceinline__ void tern_mmq_word(uint32_t w, uint32_t R[5]) {
+    uint32_t qe = w & 0x00ff00ffu, qo = (w >> 8) & 0x00ff00ffu;
+#pragma unroll
+    for (int n = 0; n < 5; ++n) {
+        const uint32_t E = qe * 3u, O = qo * 3u;
+        R[n] = __vsub4(((E >> 8) & 0x00ff00ffu) | (O & 0xff00ff00u), 0x01010101u);   // trit - 1 per byte
+        qe = E & 0x00ff00ffu;
+        qo = O & 0x00ff00ffu;
+    }
+}
+
+template <int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_ptq1_0(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int nwarps = mmq_get_nwarps_device();
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+    constexpr int row_ints = MMQ_MMA_TILE_X_K_Q8_0;
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, mmq_y);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+    constexpr int row_ints = 2*MMQ_TILE_NE_K + 1;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    constexpr int blocks_per_iter = MMQ_ITER_K / 128;                 // 2 = threads per row
+    constexpr int nrows = warp_size / blocks_per_iter;
+
+    const int kbx = threadIdx.x % blocks_per_iter;
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/blocks_per_iter;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const uint32_t * wb = (const uint32_t *) ((const uint8_t *) x + ((int64_t) kbx0 + (int64_t) i*stride + kbx) * 28);
+        int * dst = x_qs + i*row_ints + kbx*(4*QI8_0);
+#pragma unroll
+        for (int w = 0; w < 6; ++w) {
+            uint32_t R[5];
+            tern_mmq_word(wb[w], R);
+#pragma unroll
+            for (int n = 0; n < 5; ++n) dst[w < 4 ? w + 4*n : 20 + (w - 4) + 2*n] = (int) R[n];
+        }
+        uint32_t R[5];
+        tern_mmq_word(wb[6], R);                                      // bytes 24, 25 = qh (26, 27 = d: ignored)
+        dst[30] = (int) __byte_perm(R[0], R[1], 0x5410);              // elements 120, 121, 122, 123
+        dst[31] = (int) __byte_perm(R[2], R[3], 0x5410);              // elements 124, 125, 126, 127
+    }
+
+    constexpr int scale_entries_per_row = blocks_per_iter * 4;
+    const int ksx = threadIdx.x % scale_entries_per_row;
+    const int scale_block = ksx / 4;
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const uint8_t * b = (const uint8_t *) x + ((int64_t) kbx0 + (int64_t) i*stride + scale_block) * 28;
+        const float d = __half2float(*(const half *) (b + 26));
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + ksx] = d;
+#else
+        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + ksx] = d;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+template <int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_pq2_0(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    load_tiles_tern<mmq_y, need_check, false>(x, x_tile, kbx0, i_max, stride);
 }
 
 template <int mmq_y, bool need_check> static __device__ __forceinline__ void load_tiles_q4_0(
@@ -3445,6 +3624,22 @@ struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_Q2_0> {
 };
 
 template <int mmq_x, int mmq_y, bool need_check>
+struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_PTQ1_0> {   // [ALPHA_TERN_MMQ]
+    static constexpr int              vdr          = VDR_Q2_0_Q8_1_MMQ;
+    static constexpr load_tiles_mmq_t load_tiles   = load_tiles_ptq1_0<mmq_y, need_check>;
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y, MMQ_Q8_1_DS_LAYOUT_D4>;
+    static constexpr vec_dot_mmq_t    vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<mmq_x, mmq_y>;
+};
+
+template <int mmq_x, int mmq_y, bool need_check>
+struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_PQ2_0> {    // [ALPHA_TERN_MMQ]
+    static constexpr int              vdr          = VDR_Q2_0_Q8_1_MMQ;
+    static constexpr load_tiles_mmq_t load_tiles   = load_tiles_pq2_0<mmq_y, need_check>;
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y, MMQ_Q8_1_DS_LAYOUT_D4>;
+    static constexpr vec_dot_mmq_t    vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<mmq_x, mmq_y>;
+};
+
+template <int mmq_x, int mmq_y, bool need_check>
 struct mmq_type_traits<mmq_x, mmq_y, need_check, GGML_TYPE_Q4_0> {
     static constexpr int              vdr          = VDR_Q4_0_Q8_1_MMQ;
     static constexpr load_tiles_mmq_t load_tiles   = load_tiles_q4_0<mmq_y, need_check>;
@@ -4445,6 +4640,8 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     template void mul_mat_q_case<type>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) \
 
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
+extern DECL_MMQ_CASE(GGML_TYPE_PTQ1_0);   // [ALPHA_TERN_MMQ]
+extern DECL_MMQ_CASE(GGML_TYPE_PQ2_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_1);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_0);

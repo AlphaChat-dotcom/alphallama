@@ -41,6 +41,9 @@ enum DType : int {
     IQ2_S   = 22,  // block 256, 82 B
     Q2_0    = 45,  // block 64, 18 B (ggml id; ISTA files store it as 42, remapped by ggml's gguf.cpp)
     NVFP4 = 40,    // ggml GGML_TYPE_NVFP4: block 64, 36 B/block (4 UE4M3 sub-scales + 32 B E2M1 nibbles)
+    // PrismML Bonsai types (ggml ids 142 / 143): group 128 with one fp16 scale
+    PQ2_0  = 142,  // 34 B/block: fp16 d + 32 B of 2-bit codes (value = code - 1)
+    PTQ1_0 = 143,  // 28 B/block: 24 B of 5 trits/byte + 2 B of 4 trits/byte + fp16 d
 };
 
 const char * dtype_name(int t);

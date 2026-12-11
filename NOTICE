@@ -38,6 +38,10 @@ license texts are in licenses/.
 - Strata, MIT License. The MTP draft block in src/llama-context-mtp4.cpp follows its
   reference implementation. See licenses/LICENSE-strata.
 
+- SEED-Voken (https://github.com/TencentARC/SEED-Voken, commit c1544efff959), Apache License 2.0.
+  The IBQ image decoder in latest/tools/gestalt/ibq.* is a ggml port of its IBQ decoder, and the
+  decoder weights we convert come from it. See licenses/LICENSE-SEED-Voken.
+
 - Marlin (IST-DASLab, as modified in vLLM / Neural Magic), Apache License 2.0.
   tools/serve/marlin/ and tools/serve/serve-marlin.cu keep their Apache-2.0 headers.
   See LICENSE.

@@ -21,7 +21,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     (void) Q;
 #else
     // ALPHA_FA_BI_MAXQ: small batches pick the tile a single query picks
-    const int64_t q_ne1 = alpha_fa_bi_small(Q->ne[1]) ? 1 : Q->ne[1];
+    const int64_t q_ne1 = alpha_fa_q_select(Q->ne[1]);   // ALPHA_FA_BI_GRAIN / ALPHA_FA_BI_MAXQ
 #endif
 
     if constexpr (ncols2 <= 8) {
@@ -332,6 +332,15 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_MMA_F16  = 400,
 };
 
+// [ALPHA_FA_KSEL] f16 decode on Ada/Blackwell picks the VECTOR kernel below K = 8192 and MMA from 8192 up when
+// gqa > 4. K is the attention ENVELOPE, which an exact MTP verify round reaches a few positions before plain decode,
+// so at the 4096 -> 8192 crossing plain and exact ran DIFFERENT kernels: exact != plain from a few positions before
+// the crossing on, which no split pin can cover. 1 = always MMA for these shapes, 2 = always vector, 0 = stock.
+static inline bool alpha_fa_long_k(int64_t k_ne1) {
+    static const int sel = getenv("ALPHA_FA_KSEL") ? atoi(getenv("ALPHA_FA_KSEL")) : 0;
+    return sel == 1 ? true : sel == 2 ? false : k_ne1 >= 8192;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -438,11 +447,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // batch (M>=3) uses MMA, so a token served alone vs in a batch would run a different kernel
         // and get different bits. Force MMA for all M so single-user and batched outputs are identical.
         // ALPHA_FA_BI_MAXQ: decide as a single query would, so a small batch runs the decode kernel
-        const int64_t q1 = alpha_fa_bi_small(Q->ne[1]) ? 1 : Q->ne[1];
+        const int64_t q1 = alpha_fa_q_select(Q->ne[1]);   // ALPHA_FA_BI_GRAIN / ALPHA_FA_BI_MAXQ
 
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
-                if (cc >= GGML_CUDA_CC_ADA_LOVELACE && q1 == 1 && Q->ne[3] == 1 && !(gqa_ratio > 4 && K->ne[1] >= 8192)) {
+                if (cc >= GGML_CUDA_CC_ADA_LOVELACE && q1 == 1 && Q->ne[3] == 1 && !(gqa_ratio > 4 && alpha_fa_long_k(K->ne[1]))) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {

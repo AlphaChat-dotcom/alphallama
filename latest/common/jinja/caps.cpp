@@ -129,7 +129,36 @@ std::string caps::to_string() const {
     return ss.str();
 }
 
-caps caps_get(jinja::program & prog) {
+std::vector<std::string> caps_effort_names(const std::string & src) {
+    // a template that checks its level against a list ('no_think', 'low', ...) writes those names right after the
+    // variable; collect the short lower-case quoted words within a window after each use of it
+    std::vector<std::string> out;
+    const std::string var = "reasoning_effort";
+    for (size_t at = src.find(var); at != std::string::npos; at = src.find(var, at + var.size())) {
+        const size_t end = std::min(src.size(), at + var.size() + 160);
+        for (size_t i = at + var.size(); i < end; ++i) {
+            const char q = src[i];
+            if (q != '\'' && q != '"') {
+                continue;
+            }
+            const size_t j = src.find(q, i + 1);
+            if (j == std::string::npos || j > end) {
+                break;
+            }
+            const std::string s = src.substr(i + 1, j - i - 1);
+            const bool word = !s.empty() && s.size() <= 16 && std::all_of(s.begin(), s.end(), [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            });
+            if (word && std::find(out.begin(), out.end(), s) == out.end()) {
+                out.push_back(s);
+            }
+            i = j;
+        }
+    }
+    return out;
+}
+
+caps caps_get(jinja::program & prog, const std::string & src) {
     caps result;
 
     static const auto has_op = [](value & v, const std::string & op_name) {
@@ -623,16 +652,42 @@ caps caps_get(jinja::program & prog) {
             return rendered;
         };
 
+        // names that mean "thinking off" when a template offers them as a level; they sort below every other level
+        static const std::vector<std::string> off_names = { "none", "off", "no_think", "nothink", "no-think", "disabled" };
+        const auto is_off = [](const std::string & level) {
+            return std::find(off_names.begin(), off_names.end(), level) != off_names.end();
+        };
+
+        // the common levels, plus the names the template itself writes next to the variable (a level such as
+        // 'no_think' that no common name reaches): its off names first, its other names after the common ones
+        std::vector<std::string> order;
+        const auto own = caps_effort_names(src);
+        for (const auto & n : own) {
+            if (is_off(n) && n != "none") {
+                order.push_back(n);
+            }
+        }
+        for (const auto & n : candidates) {
+            order.push_back(n);
+        }
+        for (const auto & n : own) {
+            if (std::find(order.begin(), order.end(), n) == order.end()) {
+                order.push_back(n);
+            }
+        }
+
         // an unknown level shows the render of the template fallback, a level that renders the same is not honored
         // levels sharing a render are aliases and the highest one is kept
         const auto unknown = render("REASONING_EFFORT_UNKNOWN");
         std::vector<std::string> renders;
         std::vector<std::string> rejected;
-        for (const auto & level : candidates) {
+        for (const auto & level : order) {
             const auto rendered = render(level);
             if (!rendered) {
-                // "none" also turns thinking off, so the server does not answer it with an error
-                if (level != "none") {
+                // "none" also turns thinking off, so the server does not answer it with an error; a name taken from
+                // the template's own text was a guess, so its failure rejects nothing
+                const bool common = std::find(candidates.begin(), candidates.end(), level) != candidates.end();
+                if (common && level != "none") {
                     rejected.push_back(level);
                 }
                 continue;
@@ -652,6 +707,12 @@ caps caps_get(jinja::program & prog) {
         // a template that renders no level fails the probe for another reason, so its failures say nothing about the levels
         if (!result.reasoning_effort_levels.empty()) {
             result.reasoning_effort_rejected = rejected;
+        }
+        for (const auto & level : result.reasoning_effort_levels) {
+            if (is_off(level)) {
+                result.reasoning_effort_off = level;
+                break;
+            }
         }
     }
 

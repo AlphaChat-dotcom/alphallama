@@ -53,6 +53,7 @@ add_library(aicore STATIC
     src/core/host_mem.cpp
     src/core/kv.cpp
     src/core/expert_pool.cpp
+    src/core/prism_hadamard.cu
     src/ops/adapter.cpp
     src/ops/ops.cpp
     src/ops/dflash2.cpp

@@ -233,6 +233,7 @@ public:
         Tensor conf;     // f32 [rows] max-softmax of those logits; set only when AI_MTP_GATE is on
     };
     // ids: i32 [T] tokens to embed; H: f32 [E, T] hidden of the previous position per row.
+    bool mtp_h_chain_ = false;   // [AI_MTP_HNORM] set by the engine while H is the head's own previous output
     MtpOut mtp(Device & dev, const Tensor & ids, const Tensor & H, const Inputs & head_in, HeadRows rows,
                const Tensor & m = Tensor{});
 

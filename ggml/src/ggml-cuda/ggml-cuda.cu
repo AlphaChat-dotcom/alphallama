@@ -39,6 +39,7 @@
 #include "ggml-cuda/dre.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/getrows.cuh"
+#include "ggml-cuda/tern.cuh"   // [ALPHA_TERN]
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
@@ -112,6 +113,11 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
     GGML_LOG_ERROR(GGML_CUDA_NAME " error: %s\n", msg);
     GGML_LOG_ERROR("  current device: %d, in function %s at %s:%d\n", id, func, file, line);
     GGML_LOG_ERROR("  %s\n", stmt);
+    if (msg && strstr(msg, "out of memory")) {   // the usual one in a server: say what it means and what to change
+        GGML_LOG_ERROR("the GPU ran out of memory (device %d); the process stops here. A request needed more GPU memory "
+                       "than was left: restart with a smaller context (-c), a smaller physical batch (-ub) or without a "
+                       "draft model, or free the GPU memory other programs use\n", id);
+    }
     // abort with GGML_ABORT to get a stack trace
     GGML_ABORT(GGML_CUDA_NAME " error");
 }
@@ -2455,6 +2461,11 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     if (has_bias && (!ffn_up_bias || !ffn_gate_bias)) {
         return false;
     }
+    // [ALPHA_TERN fusion] tern weights take ggml_cuda_mul_mat's tern branch, never a fused kernel
+    if ((ffn_up->src[0] && ggml_cuda_is_tern_type(ffn_up->src[0]->type)) ||
+        (ffn_gate->src[0] && ggml_cuda_is_tern_type(ffn_gate->src[0]->type))) {
+        return false;
+    }
 
     const bool is_mul_mat     = ffn_up->op == GGML_OP_MUL_MAT     && ffn_gate->op == GGML_OP_MUL_MAT     && glu->op == GGML_OP_GLU;
     const bool is_mul_mat_id  = ffn_up->op == GGML_OP_MUL_MAT_ID  && ffn_gate->op == GGML_OP_MUL_MAT_ID  && glu->op == GGML_OP_GLU;
@@ -2586,7 +2597,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
-                             !ggml_cuda_is_ik_type(src0->type); // ik types have no MMVQ kernel -> cuBLAS dequant path
+                             !ggml_cuda_is_ik_type(src0->type) // ik types have no MMVQ kernel -> cuBLAS dequant path
+                             && !ggml_cuda_is_tern_type(src0->type); // [ALPHA_TERN fusion] nor tern types
     // [ALPHA_SMALLM_TC] a product the small-M kernel takes is never fused into MMVQ: plain decode and the verify
     // must run the same kernel for exact == plain (see ggml_cuda_smallm_tc_covers)
     if (tensor->op == GGML_OP_MUL_MAT && ggml_cuda_smallm_tc_covers(src0, src1, dst)) {
@@ -2681,6 +2693,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const bool split = ggml_backend_buft_is_cuda_split(src0->buffer->buft);
 
+    // [ALPHA_TERN] PrismML ternary weights: int8 dp4a mat-vec for 1..8 columns; wider -> dequant + cuBLAS below
+    if (!split && ggml_cuda_tern_mul_mat(ctx, src0, src1, dst)) {
+        return;
+    }
+
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.
@@ -2694,10 +2711,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
         && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE
-        && !ggml_cuda_is_ik_type(src0->type); // ik types: no MMVQ/MMQ kernel -> cuBLAS dequant
+        && !ggml_cuda_is_ik_type(src0->type) // ik types: no MMVQ/MMQ kernel -> cuBLAS dequant
+        && !ggml_cuda_is_tern_type(src0->type); // [ALPHA_TERN] likewise
     bool use_mul_mat_q     = ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && !ggml_cuda_is_ik_type(src0->type);
+        && !ggml_cuda_is_ik_type(src0->type) && !ggml_cuda_is_tern_type(src0->type);
 
     bool any_gpus_with_slow_fp16 = false;
 
@@ -9112,6 +9130,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ3_KS:
                     case GGML_TYPE_IQ1_KT:
                         return true;
+                    case GGML_TYPE_PTQ1_0:   // [ALPHA_TERN] MUL_MAT only (tern.cu / cuBLAS dequant)
+                    case GGML_TYPE_PQ2_0:
+                        return op->op == GGML_OP_MUL_MAT;
                     default:
                         return false;
                 }
@@ -9121,6 +9142,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_GET_ROWS:
             {
                 switch (op->src[0]->type) {
+                    case GGML_TYPE_PTQ1_0:   // [ALPHA_TERN]
+                    case GGML_TYPE_PQ2_0:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:
                     case GGML_TYPE_BF16:

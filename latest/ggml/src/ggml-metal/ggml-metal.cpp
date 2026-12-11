@@ -686,6 +686,9 @@ static ggml_guid_t ggml_backend_metal_guid(void) {
 }
 
 ggml_backend_t ggml_backend_metal_init(void) {
+    if (ggml_backend_reg_dev_count(ggml_backend_metal_reg()) == 0) {
+        return NULL;
+    }
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_metal_reg(), 0);
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -1096,14 +1099,14 @@ ggml_backend_reg_t ggml_backend_metal_reg(void) {
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
 
-        const char * env = getenv("GGML_METAL_DEVICES");
-        if (env) {
-            g_devices = atoi(env);
-        }
-
         static std::vector<ggml_backend_device_ptr> devs;
 
         if (!initialized) {
+            const char * env = getenv("GGML_METAL_DEVICES");
+            if (env) {
+                g_devices = atoi(env);
+            }
+
             // workaround macOS limitation (kIOGPUCommandBufferCallbackErrorImpactingInteractivity) until proper fix becomes possible
             // ref: https://github.com/ggml-org/llama.cpp/issues/20141#issuecomment-4272947703
             setenv("AGX_RELAX_CDM_CTXSTORE_TIMEOUT", "1", true);
@@ -1115,6 +1118,21 @@ ggml_backend_reg_t ggml_backend_metal_reg(void) {
                 devs.emplace_back(dev);
 
                 reg_ctx->devices.push_back(dev);
+            }
+
+            // A GPU without SIMD-group reductions (older Apple GPUs, or a virtual GPU in a macOS VM) cannot run most
+            // kernels: each such op moves to the CPU and back, which is far slower than the CPU alone. Leave the Metal
+            // devices out then, so the whole model runs on the CPU. GGML_METAL_FORCE=1 keeps them.
+            const char * force = getenv("GGML_METAL_FORCE");
+            bool weak = false;
+            for (auto * dev : reg_ctx->devices) {
+                weak |= !ggml_metal_device_get_props((ggml_metal_device_t) dev->context)->has_simdgroup_reduction;
+            }
+            if (weak && !(force && atoi(force) != 0)) {
+                GGML_LOG_WARN("%s: the GPU has no SIMD-group reduction: running on the CPU instead of Metal "
+                              "(GGML_METAL_FORCE=1 uses Metal anyway)\n", __func__);
+                reg_ctx->devices.clear();
+                g_devices = 0;
             }
 
             reg = {

@@ -479,6 +479,30 @@ struct llama_model_qwen2 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// GeWu-Lab Gestalt: LLaDA blocks + 2D RoPE (M-RoPE) + Zone I isolated mask and vision FFN
+struct llama_model_gestalt : public llama_model_base {
+    llama_model_gestalt(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    uint32_t n_inter_layer = 0;
+    std::array<int, 2> inter_range  = { 0, 0 }; // [start, end)
+    std::array<int, 2> visual_range = { 0, 0 }; // [start, end)
+    uint32_t tok_image_start = 0;
+    uint32_t tok_image_end   = 0;
+    uint32_t tok_newline     = 0;
+    uint32_t tok_mask        = 0;
+    uint32_t tok_pad         = 0;
+
+    class input_gestalt;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_dream : public llama_model_base {
     llama_model_dream(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

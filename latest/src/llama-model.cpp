@@ -103,6 +103,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_dream(params);
         case LLM_ARCH_LLADA:
             return new llama_model_llada(params);
+        case LLM_ARCH_GESTALT:
+            return new llama_model_gestalt(params);
         case LLM_ARCH_LLADA_MOE:
             return new llama_model_llada_moe(params);
         case LLM_ARCH_RND1:
@@ -3172,6 +3174,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_DREAM:
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLADA_MOE:
+        case LLM_ARCH_GESTALT:
         case LLM_ARCH_RND1:
         case LLM_ARCH_DIFFUSION_GEMMA:
         case LLM_ARCH_CLEF:
@@ -4110,6 +4113,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_SENSENOVA_U1:
         case LLM_ARCH_QWEN2VL:
         case LLM_ARCH_PADDLEOCR:
+        case LLM_ARCH_GESTALT:
             return LLAMA_ROPE_TYPE_MROPE;
         case LLM_ARCH_QWEN3VL:
         case LLM_ARCH_QWEN3VLMOE:

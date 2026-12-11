@@ -54,8 +54,15 @@ inline const LookupCfg & lookup_cfg() {
     }();
     return c;
 }
+// [AI_LOOKUP_FASTW=W] (default 0 = off) an extra bucket of W drafts between the chain and 8, so a lookup round of up to
+// W + 1 verify rows stays on the narrow verify kernels (Bonsai's AQ2 covers <= 8 columns; 9+ rows run the prefill MMQ,
+// b7w: 21.5 vs 16.8 ms/round). With AI_LOOKUP_L0=W the slow start opens at W and only grows past it after a fully
+// accepted lookup round (a partial accept resets to W): wide rounds only for a confirmed copy (b7w: wide lookup cost the
+// code/JSON chat rows 5% by arming on short repeated spans).
 inline int lk_bucket(int n, int chain, int K) {
     if (n <= chain) return chain;
+    static const int fastw = getenv("AI_LOOKUP_FASTW") ? atoi(getenv("AI_LOOKUP_FASTW")) : 0;
+    if (fastw > chain && n <= fastw) return std::min(fastw, K);
     for (int b : { 8, 16, 32, 64, 128 }) {
         if (n <= b) return std::min(b, K);
     }

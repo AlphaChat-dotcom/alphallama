@@ -86,6 +86,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q2_0:
             mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, args, stream);
             break;
+        case GGML_TYPE_PTQ1_0:   // [ALPHA_TERN_MMQ]
+            mul_mat_q_case<GGML_TYPE_PTQ1_0>(ctx, args, stream);
+            break;
+        case GGML_TYPE_PQ2_0:
+            mul_mat_q_case<GGML_TYPE_PQ2_0>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ1_M:
             mul_mat_q_case<GGML_TYPE_IQ1_M>(ctx, args, stream);
             break;

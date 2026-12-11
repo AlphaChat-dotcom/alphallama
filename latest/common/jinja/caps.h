@@ -26,6 +26,9 @@ struct caps {
     // reasoning effort levels the template raises on
     std::vector<std::string> reasoning_effort_rejected;
 
+    // the template's own level that turns thinking off ("none", "no_think", ...), empty when it has none
+    std::string reasoning_effort_off;
+
     // one of the 2 content capabilities must be true
     bool supports_string_content = true;
     bool supports_typed_content = false;
@@ -39,7 +42,11 @@ struct caps {
     std::string to_string() const;
 };
 
-caps caps_get(jinja::program & prog);
+// src: the template's source text, which may name levels beyond the common ones (empty: the common ones only)
+caps caps_get(jinja::program & prog, const std::string & src = "");
+
+// quoted level-like names written near reasoning_effort in a template's source
+std::vector<std::string> caps_effort_names(const std::string & src);
 
 void caps_apply_preserve_reasoning(jinja::context & ctx, bool enabled);
 void caps_apply_reasoning_effort(jinja::context & ctx, const std::string & effort);

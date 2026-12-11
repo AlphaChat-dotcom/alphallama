@@ -6,6 +6,7 @@
 #include "kernels/kernels.h"
 
 #include <algorithm>
+#include <thread>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -453,7 +454,14 @@ static std::string ws_env_hash() {   // every switch that can change which code 
         const bool ours = s.rfind("AI_", 0) == 0 || s.rfind("ALPHA_", 0) == 0 || s.rfind("GGML_", 0) == 0;
         const bool planning_only = s.rfind("AI_WS_", 0) == 0 || s.rfind("AI_FORCE_VRAM_MB=", 0) == 0 ||
                                    s.rfind("AI_KV_MARGIN_MB=", 0) == 0;
-        if (ours && !planning_only) v.push_back(s);
+        // [ai6] diagnostic switches only observe (dumps, logs, checks, censuses): they must not enter the key, or turning
+        // one on recalibrates the workspace and moves plain's kernels and greedy text (AI_TF_DUMP did)
+        const std::string name = s.substr(0, s.find('='));
+        auto ends = [&](const char * suf) { const size_t n = strlen(suf); return name.size() >= n && name.compare(name.size() - n, n, suf) == 0; };
+        const bool diagnostic = name == "AI_TF_DUMP" || name == "AI_DUMP_DIR" || ends("_LOG") || ends("_CHECK") ||
+                                ends("_CENSUS") || ends("_DUMP") || ends("_VERBOSE") ||
+                                name.rfind("AI_DIAG_", 0) == 0;
+        if (ours && !planning_only && !diagnostic) v.push_back(s);
     }
     std::sort(v.begin(), v.end());
     uint64_t h = 1469598103934665603ULL;   // FNV-1a
@@ -2237,6 +2245,13 @@ int Engine::decode_round(const std::function<bool(int, int32_t)> & sink, Timing 
         const auto r2 = clock_t_::now();
         prog_.offload_after_round();   // doorbell admission between rounds (no-op without it)
 
+        // [AI_DIAG_ROUND_SLEEP_US] diagnostic: sleep this long on the host after each round's synchronize (no device
+        // work), to test whether output depends on host timing; AI_DIAG_ROUND_SYNC2=1 adds a second synchronize, the
+        // dump's blocking call without its read (both excluded from the workspace key)
+        static const long diag_sleep = getenv("AI_DIAG_ROUND_SLEEP_US") ? atol(getenv("AI_DIAG_ROUND_SLEEP_US")) : 0;
+        static const bool diag_sync2 = getenv("AI_DIAG_ROUND_SYNC2") && atoi(getenv("AI_DIAG_ROUND_SYNC2")) != 0;
+        if (diag_sleep > 0) std::this_thread::sleep_for(std::chrono::microseconds(diag_sleep));
+        if (diag_sync2) dev_.synchronize();
         static const bool tf_dump = getenv("AI_TF_DUMP") != nullptr;
         if (tf_dump && B == 1 && o.logits.valid() && !st[0].done && !ws_calibrating_) {
             const int64_t V    = o.logits.ne[0];

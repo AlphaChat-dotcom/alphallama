@@ -146,6 +146,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_SMALLTHINKER,     "smallthinker"     },
     { LLM_ARCH_LLADA,            "llada"            },
     { LLM_ARCH_LLADA_MOE,        "llada-moe"        },
+    { LLM_ARCH_GESTALT,          "gestalt"          },
     { LLM_ARCH_SEED_OSS,         "seed_oss"         },
     { LLM_ARCH_GROVEMOE,         "grovemoe"         },
     { LLM_ARCH_APERTUS,          "apertus"          },
@@ -468,6 +469,15 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_LILICORR_MLP_HIDDEN_SIZE,   "lilicorr.mlp_hidden_size"  },
 
     { LLM_KV_SHORTCONV_L_CACHE, "%s.shortconv.l_cache" },
+
+    { LLM_KV_GESTALT_INTER_LAYER_COUNT,  "%s.interaction.layer_count"  },
+    { LLM_KV_GESTALT_INTER_TOKEN_RANGE,  "%s.interaction.token_range"  },
+    { LLM_KV_GESTALT_VISUAL_TOKEN_RANGE, "%s.visual.token_range"       },
+    { LLM_KV_GESTALT_IMAGE_START_ID,     "%s.image.start_token_id"     },
+    { LLM_KV_GESTALT_IMAGE_END_ID,       "%s.image.end_token_id"       },
+    { LLM_KV_GESTALT_IMAGE_NEWLINE_ID,   "%s.image.newline_token_id"   },
+    { LLM_KV_GESTALT_MASK_ID,            "%s.attention.mask_token_id"  },
+    { LLM_KV_GESTALT_PAD_ID,             "%s.attention.pad_token_id"   },
 
     // inkling (private arch)
     { LLM_KV_INKLING_D_REL,               "%s.d_rel"               },
@@ -1601,6 +1611,7 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
         case LLM_ARCH_DREAM:
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLADA_MOE:
+        case LLM_ARCH_GESTALT:
         case LLM_ARCH_RND1:
         case LLM_ARCH_DIFFUSION_GEMMA:
             return true;

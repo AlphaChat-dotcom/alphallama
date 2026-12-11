@@ -125,6 +125,11 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
     GGML_LOG_ERROR(GGML_CUDA_NAME " error: %s\n", msg);
     GGML_LOG_ERROR("  current device: %d, in function %s at %s:%d\n", id, func, file, line);
     GGML_LOG_ERROR("  %s\n", stmt);
+    if (msg && strstr(msg, "out of memory")) {   // the usual one in a server: say what it means and what to change
+        GGML_LOG_ERROR("the GPU ran out of memory (device %d); the process stops here. A request needed more GPU memory "
+                       "than was left: restart with a smaller context (-c), a smaller physical batch (-ub) or without a "
+                       "draft model, or free the GPU memory other programs use\n", id);
+    }
     // abort with GGML_ABORT to get a stack trace
     GGML_ABORT(GGML_CUDA_NAME " error");
 }

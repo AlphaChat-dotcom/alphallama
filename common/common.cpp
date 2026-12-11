@@ -181,10 +181,51 @@ static int cpu_count_math_cpus(int n_cpu) {
 
 #endif // __x86_64__ && __linux__
 
+#if defined(__linux__)
+#include <sched.h>
+
+// The CPUs this process may actually use, 0 when unknown: its affinity mask, and a cgroup CPU quota (v2 cpu.max, or v1
+// cpu.cfs_quota_us / cpu.cfs_period_us) rounded up. In a container nproc shows the host's CPUs; the quota is what it gets.
+static int cpu_get_num_allowed() {
+    int n = 0;
+    cpu_set_t aff;
+    if (sched_getaffinity(0, sizeof(aff), &aff) == 0) {
+        n = CPU_COUNT(&aff);
+    }
+    long quota = -1, period = 0;
+    if (FILE * f = fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        char q[32] = {};
+        if (fscanf(f, "%31s %ld", q, &period) == 2 && strcmp(q, "max") != 0) {
+            quota = atol(q);
+        }
+        fclose(f);
+    } else {
+        for (const char * d : { "/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct" }) {
+            FILE * fq = fopen((std::string(d) + "/cpu.cfs_quota_us").c_str(), "r");
+            FILE * fp = fopen((std::string(d) + "/cpu.cfs_period_us").c_str(), "r");
+            if (fq && fp && fscanf(fq, "%ld", &quota) == 1 && fscanf(fp, "%ld", &period) == 1) {
+                fclose(fq); fclose(fp);
+                break;
+            }
+            if (fq) fclose(fq);
+            if (fp) fclose(fp);
+            quota = -1;
+        }
+    }
+    if (quota > 0 && period > 0) {
+        const int q = (int) std::max<long>(1, (quota + period - 1) / period);
+        if (n == 0 || q < n) {
+            n = q;
+        }
+    }
+    return n;
+}
+#endif
+
 /**
  * Returns number of CPUs on system that are useful for math.
  */
-int32_t cpu_get_num_math() {
+static int32_t cpu_get_num_math_host() {
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
     int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (n_cpu < 1) {
@@ -202,6 +243,18 @@ int32_t cpu_get_num_math() {
     }
 #endif
     return cpu_get_num_physical_cores();
+}
+
+int32_t cpu_get_num_math() {
+    int32_t n = cpu_get_num_math_host();
+#if defined(__linux__)
+    // never more threads than the CPUs this process is allowed (a container's quota or cpuset)
+    const int allowed = cpu_get_num_allowed();
+    if (allowed > 0 && n > allowed) {
+        n = allowed;
+    }
+#endif
+    return n;
 }
 
 // Helper for setting process priority

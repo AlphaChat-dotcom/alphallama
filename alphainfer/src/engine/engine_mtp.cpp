@@ -119,7 +119,9 @@ void Engine::chain(std::vector<Tensor> & drafts, Qwen35Hybrid::MtpOut first, con
         in.cells        = dev_.ws_alloc(I64, B);
         in.mask         = dev_.ws_alloc(F16, n_kv, 1, 1, B);
         op::mtp_step_inputs(dev_, base, m, B, offset0 + s, R, fc, n_kv, in.pos4, in.cells, in.mask, delta);
+        prog_.mtp_h_chain_ = true;
         auto o = prog_.mtp(dev_, tok, H, in, Qwen35Hybrid::HeadRows::All);
+        prog_.mtp_h_chain_ = false;
         tok = o.token;
         H   = o.hidden;
         drafts.push_back(tok);

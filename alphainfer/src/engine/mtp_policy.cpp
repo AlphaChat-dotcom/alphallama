@@ -152,13 +152,11 @@ bool apply_mtp_policy(EngineConfig & cfg, int mode) {
         fprintf(stderr, "[ai] AI_A16: Q8_0 projections + Q6_K head on the f16-activation tensor-core kernels at 1..8 "
                         "columns (ALPHA_SMALLM_TC=%s, A16=%s)\n", getenv("ALPHA_SMALLM_TC"), getenv("ALPHA_SMALLM_A16"));
     }
-    // ALPHA_FA_KVMAX_SMALL=0 on cc >= 12 MoE: skip flash_attn_mask_to_KV_max at decode / verify widths. It is a
-    // one-CTA backward scan of the mask, and under the exact stream-K split the blocks past the live length run in
-    // parallel anyway. Exact by construction (masked tiles add 0). sm_86 and dense models keep the scan. An explicit
-    // ALPHA_FA_KVMAX_SMALL wins.
-    if (kern::device_cc_major() >= 12 && !gguf_is_dense(cfg.model_path)) {
-        setenv("ALPHA_FA_KVMAX_SMALL", "0", 0);
-    }
+    // ALPHA_FA_KVMAX_SMALL: flash_attn_mask_to_KV_max at decode / verify widths too (off in ggml by default, so the
+    // llama.cpp path keeps the stock condition). On here, except cc >= 12 MoE: there it is a one-CTA backward scan of
+    // the mask, and under the exact stream-K split the blocks past the live length run in parallel anyway. Exact by
+    // construction (masked tiles add 0). An explicit ALPHA_FA_KVMAX_SMALL wins.
+    setenv("ALPHA_FA_KVMAX_SMALL", kern::device_cc_major() >= 12 && !gguf_is_dense(cfg.model_path) ? "0" : "1", 0);
     const char * q8tc = getenv("AI_Q8_TC");
     if (q8tc && atoi(q8tc) != 0 && !dense_mmq_verify) {
         setenv("ALPHA_SMALLM_TC", "32", 0);

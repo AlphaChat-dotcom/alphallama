@@ -886,6 +886,147 @@ struct server_slot {
     }
 };
 
+// true when the fit keeps every layer of the model (and the drafter, if any) in device memory at n_ctx on `devices`
+// (empty = the default device set): it neither lowered -ngl, nor shortened the context, nor moved tensors to the CPU
+static bool alpha_fits_whole(const common_params & params, int32_t n_ctx, const std::vector<ggml_backend_dev_t> & devices) {
+    common_params p = params;
+    p.n_ctx = n_ctx;
+    if (!devices.empty()) {
+        p.devices = devices;
+        p.devices.push_back(nullptr);
+    }
+    auto mparams = common_model_params_to_llama(p);
+    auto cparams = common_context_params_to_llama(p);
+    const int32_t  ngl0  = mparams.n_gpu_layers;
+    const uint32_t nctx0 = cparams.n_ctx;
+    common_fit_apply(p, mparams, cparams);
+    // the override list is padded for the fit (arg.cpp), so a new first entry means it moved tensors
+    return !(mparams.n_gpu_layers != ngl0 || cparams.n_ctx != nctx0 ||
+        (!p.tensor_buft_overrides.empty() && p.tensor_buft_overrides[0].pattern != nullptr &&
+         params.tensor_buft_overrides[0].pattern == nullptr));
+}
+
+// [gpus] the card choice for alphallama-serve's hand-over. ALPHA_GPUS=auto (the serve's default): a model that fits one
+// card runs on the card with the most free memory (a layer split makes a single request slower: the cards take turns);
+// one that does not fit one card is split by layer over the usable cards; one that does not fit them either runs on one
+// card with the rest in host memory. ALPHA_GPUS=0,1 / 1: these cards (CUDA order). -dev / --device wins over both.
+// Cards left out of auto: integrated graphics, and cards with under 2 GiB free (busy with another program, or too small).
+static void alpha_choose_gpus(common_params & params) {
+    const char * g = getenv("ALPHA_GPUS");
+    if (!g || !*g) {
+        return;
+    }
+    if (!params.devices.empty()) {
+        LOG_INF("[gpus] -dev / --device given: the card choice is yours\n");
+        return;
+    }
+    constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+    struct card { int idx; ggml_backend_dev_t dev; size_t free, total; std::string name; };
+    std::vector<card> all;
+    ggml_backend_load_all();
+    int idx = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            LOG_INF("[gpus] %s left out: integrated graphics\n", ggml_backend_dev_description(dev));
+            continue;
+        }
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(dev, &fr, &tot);
+        all.push_back({ idx++, dev, fr, tot, ggml_backend_dev_description(dev) });
+    }
+    if (all.empty()) {
+        return;
+    }
+    std::string list;
+    for (const card & c : all) {
+        list += string_format("%s%d %s (%.1f GB, %.1f free)", list.empty() ? "" : ", ", c.idx, c.name.c_str(), c.total / GiB, c.free / GiB);
+    }
+    LOG_INF("[gpus] %zu card%s: %s\n", all.size(), all.size() == 1 ? "" : "s", list.c_str());
+
+    std::vector<card> use;
+    const bool asked = strcmp(g, "auto") != 0 && strcmp(g, "all") != 0;
+    if (asked) {
+        for (const std::string & t : string_split<std::string>(g, ',')) {
+            const int want = atoi(t.c_str());
+            auto it = std::find_if(all.begin(), all.end(), [&](const card & c) { return c.idx == want; });
+            if (it == all.end()) {
+                LOG_WRN("[gpus] --gpus %s: there is no card %d; using the automatic choice\n", g, want);
+                use.clear();
+                break;
+            }
+            use.push_back(*it);
+        }
+    }
+    const bool forced = !use.empty();
+    if (!forced) {
+        if (all.size() == 1) {
+            return;   // one card: nothing to choose, the default device set is that card
+        }
+        for (const card & c : all) {
+            if (c.free < (size_t) (2 * GiB)) {
+                if (c.total - c.free > (size_t) (2 * GiB)) {
+                    LOG_INF("[gpus] card %d left out: only %.1f GB free (another program uses %.1f GB)\n", c.idx, c.free / GiB, (c.total - c.free) / GiB);
+                } else {
+                    LOG_INF("[gpus] card %d left out: %s with %.1f GB is too small to hold a share of the model\n", c.idx, c.name.c_str(), c.total / GiB);
+                }
+                continue;
+            }
+            use.push_back(c);
+        }
+        if (use.empty()) {
+            return;
+        }
+    }
+    std::sort(use.begin(), use.end(), [](const card & a, const card & b) { return a.free > b.free; });
+    auto devs_of = [](const std::vector<card> & cs) {
+        std::vector<ggml_backend_dev_t> d;
+        for (const card & c : cs) d.push_back(c.dev);
+        return d;
+    };
+    auto names_of = [](const std::vector<card> & cs) {
+        std::string n;
+        for (const card & c : cs) n += string_format("%s%d", n.empty() ? "" : ",", c.idx);
+        return n;
+    };
+    auto apply = [&](const std::vector<card> & cs) {
+        params.devices = devs_of(cs);
+        params.devices.push_back(nullptr);
+    };
+    const bool one_fits = alpha_fits_whole(params, params.n_ctx, { use[0].dev });
+    if (forced) {
+        apply(use);
+        if (use.size() > 1) {
+            LOG_INF("[gpus] --gpus %s: split by layer over cards %s as asked%s\n", g, names_of(use).c_str(),
+                    one_fits ? string_format(" (the model fits card %d; one request may be slower than on one card)", use[0].idx).c_str() : "");
+        } else {
+            LOG_INF("[gpus] --gpus %s: card %d only\n", g, use[0].idx);
+        }
+        return;
+    }
+    if (one_fits || use.size() == 1) {
+        apply({ use[0] });
+        LOG_INF("[gpus] one card (%d, %s): %s\n", use[0].idx, use[0].name.c_str(),
+                one_fits ? "the model and its context fit it; a split would be slower for a single request"
+                         : "the only usable card");
+        return;
+    }
+    bool mixed = false;
+    for (const card & c : use) mixed = mixed || c.name != use[0].name;
+    if (alpha_fits_whole(params, params.n_ctx, devs_of(use))) {
+        apply(use);
+        LOG_INF("[gpus] split by layer over cards %s%s: the model does not fit one card; layers placed by free memory (each "
+                "card's share is in the load log below)\n", names_of(use).c_str(), mixed ? " (mixed cards)" : "");
+        return;
+    }
+    apply({ use[0] });
+    LOG_INF("[gpus] the model does not fit %zu cards either; one card (%d) with the rest in host memory\n", use.size(), use[0].idx);
+}
+
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
 static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
@@ -1231,6 +1372,19 @@ private:
 
         const bool is_resume = sleeping;
 
+        // [gpus] which cards (alphallama-serve's hand-over sets ALPHA_GPUS); before the drafter check, which then fits on them
+        if (!is_resume && params.fit_params) {
+            alpha_choose_gpus(params);
+            // ALPHA_FIT_WHOLE_OR_FAIL (set by the --models front for each engine): the model, its context and drafter must fit
+            // wholly in the free GPU memory left by the engines already loaded; otherwise stop instead of moving layers to the CPU
+            if (const char * fw = getenv("ALPHA_FIT_WHOLE_OR_FAIL"); fw && atoi(fw) != 0 && !params.speculative.has_dft() &&
+                    !alpha_fits_whole(params, params.n_ctx, {})) {
+                LOG_ERR("[gpus] the model does not fit wholly in the free GPU memory at a %d-token context (the fit would move "
+                        "layers to the CPU or shorten the context); not starting\n", params.n_ctx);
+                return false;
+            }
+        }
+
         // a drafter added by alphallama-serve's hand-over (ALPHA_LATEST_DRAFTER_FIT=1) is kept only when the fit can hold
         // it with the whole model in device memory; otherwise the fit would move layers of the model to the CPU, which
         // costs more than the drafter gains, so continue with n-gram lookup instead
@@ -1238,19 +1392,7 @@ private:
         // up the drafter (with the output head on the CPU every verify computes its logits there, with the GPU idle)
         if (const char * fc = getenv("ALPHA_LATEST_DRAFTER_FIT"); fc && atoi(fc) != 0 && !is_resume &&
                 params.fit_params && params.speculative.has_dft()) {
-            auto fits_whole = [&](int32_t n_ctx) {
-                common_params p = params;
-                p.n_ctx = n_ctx;
-                auto mparams = common_model_params_to_llama(p);
-                auto cparams = common_context_params_to_llama(p);
-                const int32_t  ngl0  = mparams.n_gpu_layers;
-                const uint32_t nctx0 = cparams.n_ctx;
-                common_fit_apply(p, mparams, cparams);
-                // the override list is padded for the fit (arg.cpp), so a new first entry means it moved tensors
-                return !(mparams.n_gpu_layers != ngl0 || cparams.n_ctx != nctx0 ||
-                    (!p.tensor_buft_overrides.empty() && p.tensor_buft_overrides[0].pattern != nullptr &&
-                     params.tensor_buft_overrides[0].pattern == nullptr));
-            };
+            auto fits_whole = [&](int32_t n_ctx) { return alpha_fits_whole(params, n_ctx, {}); };
             bool moved = !fits_whole(params.n_ctx);
             if (moved && atoi(fc) == 2) {
                 for (const int32_t n_ctx : { 12288, 8192, 6144, 4096 }) {

@@ -1629,11 +1629,13 @@ json oaicompat_chat_params_parse(
     }
 
     // parse the "enable_thinking" kwarg to override the default value
+    bool thinking_off_asked = false;   // switched off by the request or the server's kwargs, not by the default
     auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
     if (enable_thinking_kwarg == "true") {
         inputs.enable_thinking = true;
     } else if (enable_thinking_kwarg == "false") {
         inputs.enable_thinking = false;
+        thinking_off_asked = true;
     } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
@@ -1644,6 +1646,7 @@ json oaicompat_chat_params_parse(
         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
         if (reasoning_effort == "none") {
             inputs.enable_thinking = false;
+            thinking_off_asked = true;
             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
                 inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
@@ -1656,6 +1659,16 @@ json oaicompat_chat_params_parse(
                 throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+        }
+    }
+
+    // Thinking switched off on purpose (enable_thinking false, or reasoning_effort "none") reaches a template that turns
+    // it off only through its own effort level, e.g. 'no_think': pass that level, unless the request names a level
+    // itself. Not on the default alone: a template that never reads enable_thinking leaves it false by default.
+    if (thinking_off_asked && inputs.chat_template_kwargs.find("reasoning_effort") == inputs.chat_template_kwargs.end()) {
+        const auto off = json_value(caps, "reasoning_effort_off", std::string());
+        if (!off.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(off).dump();
         }
     }
 

@@ -186,10 +186,9 @@ int main(int argc, char ** argv) {
     std::string cmdline;
     for (int i = 0; i < argc; ++i) { cmdline += argv[i]; cmdline += " "; }
 
+    // A bad argument is already named by the parser, with the usage hint: the error assistant is not started for it
+    // (it loaded a model and answered a typo with a guess)
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
-        fprintf(stderr, "%s\n", alpha_error_explain(
-            "Failed to parse command line arguments",
-            cmdline).c_str());
         return 1;
     }
 

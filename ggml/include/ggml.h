@@ -466,6 +466,8 @@ extern "C" {
         // prefix (row_meta_size in the type traits).
         GGML_TYPE_IQ4_K   = 139,
         GGML_TYPE_IQ6_K   = 141,
+        GGML_TYPE_PQ2_0   = 142, // [ALPHA_PRISM_TYPES] PrismML group-128 2-bit (fp16 d + 32 B codes)
+        GGML_TYPE_PTQ1_0  = 143, // [ALPHA_PRISM_TYPES] PrismML group-128 ternary (24 B + 2 B trits + fp16 d)
         GGML_TYPE_IQ4_KS  = 144,
         GGML_TYPE_IQ5_KS  = 152,
         GGML_TYPE_IQ3_KS  = 156,

@@ -942,6 +942,21 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
     static constexpr int qi = QI2_0;
 };
 
+// [ALPHA_TERN_MMQ] PrismML group-128 types: four 32-value chunks per block
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PTQ1_0> {
+    static constexpr int qk = 128;
+    static constexpr int qr = 1;
+    static constexpr int qi = 4;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_PQ2_0> {
+    static constexpr int qk = 128;
+    static constexpr int qr = 1;
+    static constexpr int qi = 4;
+};
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q1_0> {
     static constexpr int qk = QK1_0;

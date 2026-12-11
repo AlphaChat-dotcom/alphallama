@@ -13,6 +13,32 @@ static inline bool alpha_fa_bi_small(int64_t q_ne1) {
     }();
     return q_ne1 >= 2 && q_ne1 <= lim;
 }
+// [ALPHA_FA_BI_GRAIN] a PINNED query-tile grain for small widths: every launch with 1..G query rows (plain decode
+// AND an MTP verify of up to G rows) selects its tile as if it had exactly G rows, so plain and verify run ONE kernel
+// configuration and a verify's G rows share each KV tile load -- where ALPHA_FA_BI_MAXQ gives every row its own
+// 1-query tile and the verify re-reads the KV once per row (an MTP verify then costs several times plain decode per cell).
+// This is GGML_CUDA_BATCH_INVARIANT's pinned grain made a runtime switch. Bit-identity of a row across tile COLUMN
+// slots must be gated (a column-rotation test), not assumed. 0 = off (ALPHA_FA_BI_MAXQ decides).
+static inline int alpha_fa_bi_grain() {
+    static const int g = []() { const char * e = getenv("ALPHA_FA_BI_GRAIN"); return e ? atoi(e) : 0; }();
+    return g;
+}
+// The query width a launch selects its tile geometry from.
+static inline int64_t alpha_fa_q_select(int64_t q_ne1) {
+    const int g = alpha_fa_bi_grain();
+    if (g > 0 && q_ne1 <= g) return g;
+    return alpha_fa_bi_small(q_ne1) ? 1 : q_ne1;
+}
+// [ALPHA_FA_KVMAX_SMALL] scan the mask for the last unmasked KV block on small query widths too (decode, MTP verify),
+// not only at >= 1024 queries or several sequences. AlphaInfer launches attention over a power-of-two ENVELOPE with
+// the live length in the mask, so a decode at 16.5K cells reads a 32K envelope: half its KV traffic is masked cells
+// (read at about full memory bandwidth, for plain decode and MTP verify alike). The vector kernel
+// already stops at KV_max; skipped cells are fully masked, so the result is unchanged. Needs >= 2 KQ blocks.
+// Default off (the stock condition); the alphainfer engine sets ALPHA_FA_KVMAX_SMALL=1 for its decode.
+static inline bool alpha_fa_kvmax_small(int64_t q_ne1, int64_t k_ne1) {
+    static const bool on = []() { const char * e = getenv("ALPHA_FA_KVMAX_SMALL"); return e ? atoi(e) != 0 : false; }();
+    return on && q_ne1 <= 16 && k_ne1 >= 2 * 256;
+}
 #include "convert.cuh"
 #include "vecdotq.cuh"
 
@@ -1054,7 +1080,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || alpha_fa_kvmax_small(Q->ne[1], K->ne[1]))) {   // ALPHA_FA_KVMAX_SMALL
         const int s31 = mask->nb[1] / sizeof(half2);
         const int s33 = mask->nb[3] / sizeof(half2);
 
@@ -1109,9 +1135,33 @@ void launch_fattn(
             const int efficiency_loss_percent = nblocks_stream_k_rounded > 0
                 ? 100 * (nblocks_stream_k_raw - nblocks_stream_k_rounded) / nblocks_stream_k_raw
                 : 100;
-            const int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
+            int nblocks_stream_k = efficiency_loss_percent <= max_efficiency_loss_percent
                 ? nblocks_stream_k_rounded
                 : nblocks_stream_k_raw;
+            // [ALPHA_FA_SK_TPB] a CONSTANT number of KV tiles per stream-K block at small query widths. The count above is
+            // capped by the SM count (max_blocks), so once ntiles_KV*ntiles_dst_geo exceeds it the same block count shares
+            // out twice the KV tiles at the next envelope: every block boundary inside the live region moves and the same
+            // row is reduced in a different order. AlphaInfer launches attention over a power-of-two ENVELOPE that an MTP
+            // verify round reaches a few positions before plain decode does, so exact MTP != plain from the first
+            // crossing on (sm_86 takes this MMA kernel at decode, not the vector one ALPHA_FA_BI_PB pins: identical up
+            // to the crossing, every row after it differs). With TPB tiles per block, block b
+            // covers KV tiles [b*TPB, (b+1)*TPB) of its output tile at every envelope; blocks past the live length leave
+            // max -FLT_MAX/2 and sum 0, which the fixup merges with scale 0 against scale expf(0) == 1. Needs >= 2 blocks
+            // per tile at every envelope: one block normalises in the kernel, two or more in the fixup. 0 = stock.
+            {
+                static const int alpha_tpb = getenv("ALPHA_FA_SK_TPB") ? atoi(getenv("ALPHA_FA_SK_TPB")) : 0;
+                if (alpha_tpb > 0 && Q->ne[1] <= 16) {
+                    if (ntiles_KV % alpha_tpb == 0 && ntiles_KV / alpha_tpb >= 2) {
+                        nblocks_stream_k = ntiles_dst_geo * (ntiles_KV / alpha_tpb);
+                        static bool told = false;
+                        if (!told) { told = true; fprintf(stderr, "[fa-bi] ALPHA_FA_SK_TPB=%d live: %d KV tiles -> %d stream-K blocks per output tile\n", alpha_tpb, ntiles_KV, ntiles_KV / alpha_tpb); }
+                    } else {
+                        static bool warned = false;
+                        if (!warned) { warned = true; fprintf(stderr, "[fa-bi] ALPHA_FA_SK_TPB=%d does not split %d KV tiles into >= 2 equal blocks; stock split\n", alpha_tpb, ntiles_KV); }
+                    }
+                }
+            }
+
 
             blocks_num.x = nblocks_stream_k;
             if (ntiles_dst_geo != ntiles_dst) {
@@ -1161,6 +1211,19 @@ void launch_fattn(
             }
         }
 #endif
+        // [ALPHA_FA_BI_PB] a CONSTANT KV split count. The scan above derives parallel_blocks from ntiles_KV, i.e. from the
+        // attention ENVELOPE, and the vector kernel strides KV tiles by gridDim.y -- so the same row computed under two
+        // envelopes is reduced in a different order. On Ada/Blackwell decode takes this kernel, and near an envelope
+        // boundary plain decode and an MTP verify round see different envelopes: exact MTP != plain (sm_120, 2026-10-07).
+        // With a constant split each block gets the same live tiles in the same order whatever the envelope; blocks past
+        // the live length add exact zeros in the combine. Set by the engine for exact MTP; 0 = the scan.
+        {
+            static const int alpha_pb = getenv("ALPHA_FA_BI_PB") ? atoi(getenv("ALPHA_FA_BI_PB")) : 0;
+            if (alpha_pb > 0) {
+                parallel_blocks = alpha_pb;
+            }
+        }
+
 
         blocks_num.x = ntiles_x;
         blocks_num.y = parallel_blocks;

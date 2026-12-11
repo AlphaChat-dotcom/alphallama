@@ -29,6 +29,8 @@ const char * dtype_name(int t) {
         case IQ3_XXS: return "iq3_xxs";
         case IQ2_S: return "iq2_s";
         case Q2_0: return "q2_0";
+        case PQ2_0: return "pq2_0";
+        case PTQ1_0: return "ptq1_0";
         default:   return "?";
     }
 }
@@ -62,6 +64,8 @@ size_t type_size(int type) {
         case IQ3_XXS: return 98;
         case IQ2_S:   return 82;
         case Q2_0:    return 18;
+        case PQ2_0:   return 34;
+        case PTQ1_0:  return 28;
         default:   throw std::runtime_error("ai::type_size: unsupported dtype " + std::to_string(type));
     }
 }
@@ -72,6 +76,7 @@ int64_t block_size(int type) {
         case Q2_K: case Q3_K: case Q4_K: case Q5_K: case Q6_K: case IQ4_XS: case IQ3_S: return 256;
         case IQ2_XXS: case IQ2_XS: case IQ3_XXS: case IQ2_S: return 256;
         case NVFP4: case Q2_0: return 64;
+        case PQ2_0: case PTQ1_0: return 128;
         // unblocked scalar types
         case F32: case F16: case BF16: case I8: case I32: case I64: return 1;
         // Throws rather than returning 1: a default of 1 for an unknown blocked type would be a wrong

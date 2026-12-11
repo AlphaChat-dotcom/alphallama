@@ -1483,7 +1483,7 @@ common_chat_template::common_chat_template(const std::string & src, const std::s
     this->bos_tok = bos_token;
     this->eos_tok = eos_token;
 
-    this->caps = jinja::caps_get(prog);
+    this->caps = jinja::caps_get(prog, this->src);
     // LOG_INF("%s: caps:\n%s\n", __func__, this->caps.to_string().c_str());
 
     this->params_init = common_chat_template_detect_params_init(this->src);
@@ -2004,5 +2004,6 @@ common_json common_chat_templates_get_caps(const common_chat_templates * chat_te
     common_json result = caps.to_map();
     result["reasoning_effort_levels"] = caps.reasoning_effort_levels;
     result["reasoning_effort_rejected"] = caps.reasoning_effort_rejected;
+    result["reasoning_effort_off"] = caps.reasoning_effort_off;
     return result;
 }
