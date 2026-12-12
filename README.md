@@ -14,15 +14,54 @@ run on the CPU in parallel.
 
 ## Get it
 
-Download a package from the [latest release](https://github.com/AlphaChat-dotcom/alphallama/releases/latest):
-Linux (NVIDIA, includes the fastest AlphaInfer engine), Windows (CUDA 12 / 13, Vulkan, CPU, ARM64) or
-macOS (Apple Silicon, Intel). Then:
+Current release: **2.0.14** (2026-12-11), [release notes](https://github.com/AlphaChat-dotcom/alphallama/releases/tag/v2.0.14).
+Download the package for your machine from the [latest release](https://github.com/AlphaChat-dotcom/alphallama/releases/latest):
+
+| Package | For |
+|---|---|
+| `alphallama-v2-linux-x64-cuda12.tar.zst` | Linux x86-64, NVIDIA RTX 20 to 50 series (CUDA 12.8 runtime included; includes the AlphaInfer engine) |
+| `alphallama-v2-win-x64-cuda12.zip` | Windows x64, NVIDIA RTX 20 / 30 / 40 series, driver 551+ |
+| `alphallama-v2-win-x64-cuda13.zip` | Windows x64, NVIDIA including RTX 50 series, driver 580+ |
+| `alphallama-v2-win-x64-vulkan.zip` | Windows x64, any Vulkan GPU |
+| `alphallama-v2-win-x64-cpu.zip` | Windows x64, CPU only (AVX2) |
+| `alphallama-v2-win-arm64-cpu.zip` | Windows on ARM (Snapdragon X), CPU |
+| `alphallama-v2-macos-arm64.tar.gz` | macOS 12+, Apple Silicon (Metal) |
+| `alphallama-v2-macos-x64.tar.gz` | macOS 12+, Intel (CPU) |
+
+Each package has a `.sha256` file next to it. Check it, unpack, and start the server from the unpacked folder:
+
+```sh
+# Linux
+sha256sum -c alphallama-v2-linux-x64-cuda12.tar.zst.sha256
+tar --zstd -xf alphallama-v2-linux-x64-cuda12.tar.zst
+
+# macOS (the packages are ad-hoc signed)
+shasum -a 256 -c alphallama-v2-macos-arm64.tar.gz.sha256
+tar -xzf alphallama-v2-macos-arm64.tar.gz
+xattr -dr com.apple.quarantine <unpacked folder>
+```
+
+On Windows, compare `Get-FileHash <file>.zip -Algorithm SHA256` with the `.sha256` file, then unzip. The Windows
+binaries are not code-signed yet; Smart App Control and some antivirus products block or quarantine them on first run.
+
+Then, from the unpacked folder:
 
 ```sh
 alphallama-serve -m model.gguf --port 8080
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+Models checked for 2.0.14, on an RTX 3090 with the Linux package: Ternary Bonsai 2.5 27B (Q2_0 and PTQ1_0),
+Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Mini and Qwen2.5-7B. Qwen4-35B-A3B is not supported yet. Known
+issues are listed in the release notes.
+
+## Speed
+
+This README carries no speed comparison yet. We publish one only when it is measured on the same card, with the
+same model file and prompts, against both llama.cpp and the leading MoE engines, with the versions named. No
+2.0.14 result meets that yet. Speed depends strongly on the model, the card and the workload; to measure your own
+setup, see [Tuning](#tuning).
 
 ## What's inside
 
