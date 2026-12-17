@@ -10,7 +10,8 @@ run on the CPU in parallel.
 
 - **One command:** `alphallama-serve -m model.gguf` measures your machine and picks the configuration measured
   best for your GPU class, behind an OpenAI-compatible API.
-- **Exact when you need it:** on validated models the multi-token-prediction output is identical to plain decoding.
+- **Exact when you need it:** on validated models, `--decode-mode exact` gives multi-token-prediction output
+  identical to plain decoding (the default favours speed; Flash-Next: `--decode-mode plain`).
 
 ## Get it
 
@@ -72,7 +73,8 @@ It keeps the llama.cpp model format (GGUF), tools and C API, and adds:
   Hot experts stay on the GPU and are read in place; the rest are streamed in or computed on the CPU in parallel
   with the GPU, so a model several times larger than VRAM still decodes at interactive speed.
 - **Multi-token prediction (MTP) decoding** for models that ship an MTP head (for example Qwen3.5 / Qwen3.6 MTP
-  GGUFs), with greedy output identical to plain decoding, plus prompt-lookup drafting for repetitive text.
+  GGUFs): fast by default, and on validated AlphaInfer models `--decode-mode exact` gives greedy output identical
+  to plain decoding; plus prompt-lookup drafting for repetitive text.
 - **`alphallama-serve`**, an OpenAI-compatible HTTP server that picks a configuration for the model and GPU
   automatically (`alphallama-serve -m model.gguf` is enough), with optional multi-user batching.
 - **Retrieval over large local corpora** in the `alphallama` server: a BM25 keyword index (in memory or

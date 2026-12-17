@@ -40,8 +40,10 @@ AI_OFFLOAD=doorbell build/bin/alphainfer -m model.gguf --chat -p "Hello" --exper
 build/bin/alphallama-serve --backend alphainfer -m Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf -np 2
 ```
 
-`alphainfer` without arguments lists its options. MTP verification is exact by default on MoE models: the output
-is identical to plain greedy decoding. Settings that are mainly useful for tuning are read from `AI_*`
+`alphainfer` without arguments lists its options. In the `alphainfer` CLI, MTP verification is exact by default on
+MoE models held fully on the GPU: the output is identical to plain greedy decoding. With expert offload the default
+is the fast verify, and an explicit exact request runs plain decode. `alphallama-serve` defaults to fast verify; use
+`--decode-mode exact`. Settings that are mainly useful for tuning are read from `AI_*`
 environment variables and documented where they are read.
 
 ## Layout
